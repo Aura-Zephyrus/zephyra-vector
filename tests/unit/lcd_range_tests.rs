@@ -3,7 +3,9 @@
 
 use crate::core::{Color, Point, Rect, UvRect};
 use crate::filter::{BlendMode, FilterChain};
-use crate::paint::{Command, DisplayList, GlyphMask, GlyphQuad, Layer, LcdOrder, SortKey, TextureRef};
+use crate::paint::{
+    Command, DisplayList, GlyphMask, GlyphQuad, Layer, LcdOrder, SortKey, TextureRef,
+};
 
 fn text_command(mask: GlyphMask) -> Command {
     Command::Text {

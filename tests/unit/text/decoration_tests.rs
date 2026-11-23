@@ -4,8 +4,8 @@ use crate::core::Point;
 use crate::render::quad::kind;
 use crate::text::stack::FixedWidth;
 use crate::text::{
-    TextDecoration, TextDecorationMode, TextDecorationStyle, TextEngine, TextRender, TextStyle,
-    TextStack,
+    TextDecoration, TextDecorationMode, TextDecorationStyle, TextEngine, TextRender, TextStack,
+    TextStyle,
 };
 
 fn quads(style: &TextStyle) -> Vec<crate::paint::GlyphQuad> {

@@ -57,15 +57,22 @@ fn emoji_font_bitmap_goes_into_atlas_as_rgba() {
     };
     let mut found = false;
     for cp in [0x1F600u32, 0x1F601, 0x1F602, 0x2764, 0x1F44D] {
-        let Some(ch) = char::from_u32(cp) else { continue };
+        let Some(ch) = char::from_u32(cp) else {
+            continue;
+        };
         let gid = src.glyph_id(ch);
-        let Some(r) = src.rasterize(gid, 109) else { continue };
+        let Some(r) = src.rasterize(gid, 109) else {
+            continue;
+        };
         if !r.is_bitmap {
             continue;
         }
         let padded = (r.width + 2 * SDF_PADDING) * (r.height + 2 * SDF_PADDING) * 4;
         assert_eq!(r.sdf.len(), padded as usize, "位图应占满 padded RGBA 区域");
-        assert!(r.sdf.chunks_exact(4).any(|p| p[0] != p[1] || p[1] != p[2]), "emoji 应是彩色的");
+        assert!(
+            r.sdf.chunks_exact(4).any(|p| p[0] != p[1] || p[1] != p[2]),
+            "emoji 应是彩色的"
+        );
         found = true;
         break;
     }

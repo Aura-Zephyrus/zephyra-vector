@@ -91,38 +91,38 @@ pub use shape::{
 #[path = "../../tests/unit/text/atlas_contract_tests.rs"]
 mod atlas_tests;
 #[cfg(test)]
-#[path = "../../tests/unit/text/metrics_tests.rs"]
-mod metrics_tests;
-#[cfg(test)]
-#[path = "../../tests/unit/text/features_tests.rs"]
-mod features_tests;
-#[cfg(test)]
-#[path = "../../tests/unit/text/decoration_tests.rs"]
-mod decoration_tests;
-#[cfg(test)]
-#[path = "../../tests/unit/text/shadow_tests.rs"]
-mod shadow_tests;
-#[cfg(test)]
-#[path = "../../tests/unit/text/ellipsis_tests.rs"]
-mod ellipsis_tests;
+#[path = "../../tests/unit/text/bitmap_tests.rs"]
+mod bitmap_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/text/color_tests.rs"]
 mod color_tests;
 #[cfg(test)]
-#[path = "../../tests/unit/text/variation_tests.rs"]
-mod variation_tests;
+#[path = "../../tests/unit/text/decoration_tests.rs"]
+mod decoration_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/text/ellipsis_tests.rs"]
+mod ellipsis_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/text/features_tests.rs"]
+mod features_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/text/fontset_stack_tests.rs"]
+mod fontset_stack_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/text/hyphenation_tests.rs"]
 mod hyphenation_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/text/metrics_tests.rs"]
+mod metrics_tests;
+#[cfg(test)]
 #[path = "../../tests/unit/text/path_tests.rs"]
 mod path_tests;
 #[cfg(test)]
-#[path = "../../tests/unit/text/bitmap_tests.rs"]
-mod bitmap_tests;
+#[path = "../../tests/unit/text/shadow_tests.rs"]
+mod shadow_tests;
 #[cfg(test)]
-#[path = "../../tests/unit/text/fontset_stack_tests.rs"]
-mod fontset_stack_tests;
+#[path = "../../tests/unit/text/variation_tests.rs"]
+mod variation_tests;
 
 pub use atlas::{
     AtlasGlyph, AtlasRaster, AtlasStats, EntryInfo, EvictPlan, EvictionPolicy, GlyphAtlas,

@@ -6,7 +6,7 @@ use crate::text::{from_system_font_set, GlyphSource, TextStyle};
 fn system_font_stack_has_fallback_coverage() {
     let (mut stack, info) = from_system_font_set();
     eprintln!("{info}");
-    assert!(stack.source().len() >= 1, "至少应加载一份字体");
+    assert!(!stack.source().is_empty(), "至少应加载一份字体");
     // 中文应落到有 CJK 的那份，emoji 应落到 emoji 那份（若系统有 emoji 字体）。
     let style = TextStyle::default();
     let (fid_cjk, g_cjk) = stack.source_mut().glyph_in('中', &style);

@@ -21,10 +21,13 @@ fn debug_output_pins_composite_variants() {
     );
     // 非空链：逐项列出，顺序即执行顺序，顺带钉住"报项数"这件事。
     assert_eq!(
-        format!("{:?}", FilterChain::single(Filter::Blur {
-            sigma_x: 1.0,
-            sigma_y: 2.0
-        })),
+        format!(
+            "{:?}",
+            FilterChain::single(Filter::Blur {
+                sigma_x: 1.0,
+                sigma_y: 2.0
+            })
+        ),
         "FilterChain { filters: [Blur { sigma_x: 1.0, sigma_y: 2.0 }] }"
     );
     assert_eq!(

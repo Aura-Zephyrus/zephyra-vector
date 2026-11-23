@@ -4,7 +4,7 @@
 //! 办法：调 fxc 重编全部入口，与提交产物逐字节比对。只改 `.hlsl` 忘记重编
 //! `.bin` 时这条会红 —— 而那种错误在 GPU 上表现为"改了没反应"，没有任何报错。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn fxc() -> Option<PathBuf> {
@@ -40,7 +40,7 @@ fn fxc() -> Option<PathBuf> {
     None
 }
 
-fn compile(fxc: &PathBuf, profile: &str, entry: &str, src: &PathBuf, dst: &PathBuf) {
+fn compile(fxc: &PathBuf, profile: &str, entry: &str, src: &Path, dst: &Path) {
     let out = Command::new(fxc)
         .args([
             "/nologo",
@@ -114,6 +114,39 @@ fn committed_nv12_dxbc_matches_hlsl_sources() {
         assert_bytes_equal(&dxbc.join(&file), &out, name);
     }
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 文本清晰度调参回归门禁：HLSL 与 WGSL 的 AA 半宽与覆盖率对比度必须保持
+/// 在已实测更锐利的一侧，避免后续改动把小字重新磨成灰晕。
+///
+/// 2026-11 实测：AA 系数 0.4→0.25 使设置面板文字区域的灰晕率 0.0716→0.0664、
+/// p95 边缘梯度 127→130；对比度 0.5→1.0 再降灰晕到 0.0664。两者都不能回退。
+#[test]
+fn text_sharpness_tuning_is_pinned() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders");
+    let hlsl =
+        std::fs::read_to_string(dir.join("hlsl").join("shade.hlsli")).expect("读 shade.hlsli 失败");
+    let wgsl = crate::shaders::wgsl_source();
+
+    // AA 半宽：0.25 * fwidth(MSDF)。放宽到 0.4 会让笔画边缘重新发糊。
+    assert!(
+        hlsl.contains("float aa = clamp(0.25 * fwidth(s_msdf), 1e-5, 0.5)"),
+        "HLSL 的 MSDF AA 半宽系数被改回宽值（应为 0.25）"
+    );
+    assert!(
+        wgsl.contains("clamp(0.25 * fwidth(s_msdf), 0.00001, 0.5)"),
+        "WGSL 的 MSDF AA 半宽系数与 HLSL 不一致（应为 0.25）"
+    );
+
+    // 覆盖率对比度：Skia 默认 0.5 之上再补一档，让细笔画的过渡更紧。
+    assert!(
+        hlsl.contains("static const float TEXT_CONTRAST = 1.0f;"),
+        "HLSL 的 TEXT_CONTRAST 被改回 0.5"
+    );
+    assert!(
+        wgsl.contains("const TEXT_CONTRAST: f32 = 1.0;"),
+        "WGSL 的 TEXT_CONTRAST 与 HLSL 不一致"
+    );
 }
 
 fn assert_bytes_equal(expected: &PathBuf, actual: &PathBuf, name: &str) {

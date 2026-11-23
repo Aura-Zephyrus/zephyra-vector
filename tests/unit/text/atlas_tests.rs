@@ -46,7 +46,9 @@ fn sparse_raster(w: u32, h: u32, offset: Point, value: u8) -> AtlasRaster {
 
 #[test]
 fn shelf_packer_never_overflows_the_atlas() {
-    let mut shelf = Shelf::new(ATLAS_SIZE);
+    // 货架逻辑与图集边长无关 —— 用一张小图集，测试才快且不受 ATLAS_SIZE 调整影响。
+    const SIDE: u32 = 256;
+    let mut shelf = Shelf::new(SIDE);
     let mut placed: Vec<(u32, u32)> = Vec::new();
     for _ in 0..2000 {
         match shelf.place(32, 32) {
@@ -59,16 +61,66 @@ fn shelf_packer_never_overflows_the_atlas() {
     // 有 off-by-one 时也通过，只有直接比对坐标才能抓住越界。
     for (x, y) in &placed {
         assert!(
-            *x + 32 <= ATLAS_SIZE && *y + 32 <= ATLAS_SIZE,
-            "字形被放在 ({x},{y})，越出 {ATLAS_SIZE}×{ATLAS_SIZE}"
+            *x + 32 <= SIDE && *y + 32 <= SIDE,
+            "字形被放在 ({x},{y})，越出 {SIDE}×{SIDE}"
         );
     }
     assert_eq!(
         placed.len(),
-        (ATLAS_SIZE / 32) as usize * (ATLAS_SIZE / 32) as usize,
+        (SIDE / 32) as usize * (SIDE / 32) as usize,
         "应恰好填满整张图集后才报满"
     );
     assert!(shelf.place(32, 32).is_none(), "图集满后必须拒绝");
+}
+
+#[test]
+fn a_taller_glyph_cannot_overflow_the_bottom_of_its_row() {
+    // 回归：原 place() 只在横向放不下时换行。若当前行由一个矮字形开头，
+    // 后来者横向仍放得下但更高，`y + h` 就会越过画布底边 —— 像素被静默裁剪、
+    // uv 却按完整高度算出，于是 glyph 319 在 1024² 图集上得到
+    // `UvRect { y: 970/1024, height: 80/1024 }`（1050 > 1024），debug 断言崩溃、
+    // release 下几个字互相错位（gallery state 路由的乱码）。
+    let mut shelf = Shelf::new(64);
+    // 7 条满行，每行高 8 → 行首 y=56，row_h=8。
+    for _ in 0..7 {
+        assert!(shelf.place(64, 8).is_some());
+    }
+    // 最后一行放一个矮字形：仍余 32px 横向空间。
+    let short = shelf.place(32, 8).unwrap();
+    assert_eq!(short.1, 56, "最后一行行首应在 y=56");
+
+    // 高字形横向放得下（32+16=48 ≤ 64），但纵向 56+40 > 64。
+    assert!(
+        shelf.place(16, 40).is_none(),
+        "高字形不得越过图集底边（旧实现在此返回 (32,56)）"
+    );
+    // 失败的 place 不得改动游标：仍然能在当前行放下一个 8px 字形。
+    let still_ok = shelf.place(32, 8).unwrap();
+    assert_eq!(still_ok, (32, 56));
+}
+
+#[test]
+fn mixed_height_placements_never_leave_the_canvas() {
+    // 混合高度 + 反复换行：所有成功返回的矩形必须完全落在画布内。
+    let mut shelf = Shelf::new(64);
+    let mut placed = Vec::new();
+    for i in 0..500u32 {
+        let w = 8 + (i % 5) * 4;
+        let h = 6 + (i % 7) * 5;
+        if let Some((x, y)) = shelf.place(w, h) {
+            assert!(
+                x + w <= 64 && y + h <= 64,
+                "placement #{i}: ({x},{y}) {w}x{h} 越出 64²"
+            );
+            placed.push((x, y, w, h));
+        }
+    }
+    assert!(!placed.is_empty());
+    // 相邻矩形不得重叠（shelf 分配的基本契约）。
+    for (a, b) in placed.iter().zip(placed.iter().skip(1)) {
+        let overlap = a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3;
+        assert!(!overlap, "相邻字形矩形重叠：{a:?} vs {b:?}");
+    }
 }
 
 #[test]
@@ -88,7 +140,7 @@ fn a_glyph_larger_than_the_atlas_is_refused() {
 
 #[test]
 fn allocate_wraps_to_a_new_row() {
-    let mut shelf = Shelf::new(ATLAS_SIZE);
+    let mut shelf = Shelf::new(1024);
     let a = shelf.place(600, 40).unwrap();
     let b = shelf.place(600, 40).unwrap();
     // 600 + 600 > 1024 → 第二个必须换行
@@ -145,7 +197,8 @@ fn the_last_row_is_filled_then_reported_full() {
     // 测不到"同一行里连续放入多个字形"这条路径。
     const W: u32 = 100;
     const H: u32 = 30;
-    let mut shelf = Shelf::new(ATLAS_SIZE);
+    const SIDE: u32 = 1024;
+    let mut shelf = Shelf::new(SIDE);
 
     // 填到剩余高度不足两行。
     while shelf.remaining_height() >= 2 * H {
@@ -153,7 +206,7 @@ fn the_last_row_is_filled_then_reported_full() {
         for _ in 0..8 {
             shelf.place(W, H).expect("100×30 总能放下");
         }
-        shelf.place(224, H).expect("补满该行");
+        shelf.place(SIDE - 8 * W, H).expect("补满该行");
     }
 
     let remaining = shelf.remaining_height();
@@ -178,7 +231,7 @@ fn the_last_row_is_filled_then_reported_full() {
     // 用**整行宽度**再试一次：shelf packer 只在放不下时才换行，而 100px 可能还
     // 塞得进当前行的横向余量（那样就不触发换行判定，也就测不到垂直空间耗尽）。
     assert!(
-        shelf.place(ATLAS_SIZE, H).is_none(),
+        shelf.place(SIDE, H).is_none(),
         "剩余不足一行时整行字形应被拒"
     );
     assert_eq!(shelf.remaining_height(), after, "失败不得推进游标");

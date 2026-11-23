@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use unicode_bidi::{ParagraphBidiInfo, LTR_LEVEL, RTL_LEVEL};
-use unicode_linebreak::{linebreaks, BreakOpportunity};
+use unicode_linebreak::linebreaks;
 use unicode_script::{Script as UniScript, UnicodeScript};
 
 use crate::core::Point;
@@ -100,9 +100,8 @@ pub fn line_break_opportunities(text: &str) -> Vec<usize> {
             .collect();
 
     let mut out: Vec<usize> = linebreaks(text)
-        .filter_map(|(offset, opportunity)| match opportunity {
-            BreakOpportunity::Mandatory | BreakOpportunity::Allowed => Some(offset),
-        })
+        // 0.1.5 的 BreakOpportunity 只有 Mandatory / Allowed 两种，均为断点。
+        .map(|(offset, _)| offset)
         .map(|raw| {
             // 不能从字素簇中间断开：向前找到最近的簇边界。
             match boundaries.binary_search(&raw) {
@@ -123,7 +122,7 @@ pub fn line_break_opportunities(text: &str) -> Vec<usize> {
 /// 不依赖词典文件（那会引入数据依赖）；用经典的 V|CV / VC|CV 启发式：
 /// - 元音-辅音-元音：在辅音前断（"ta|ble"）；
 /// - 辅音-辅音-元音：在第二个辅音前断（"win|ter"）。
-/// 只在单词内部、且两侧至少留 2 个字符，避免产生 "a-" 之类碎片。
+///   只在单词内部、且两侧至少留 2 个字符，避免产生 "a-" 之类碎片。
 pub fn hyphenation_opportunities(text: &str) -> Vec<usize> {
     fn is_vowel(c: char) -> bool {
         matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y')

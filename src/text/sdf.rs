@@ -12,12 +12,19 @@
 pub const SDF_SPREAD: f32 = 8.0;
 
 /// 默认（最小）SDF 基准字号（em 像素），也是分级表的第一档。
-pub const SDF_BASE_PX: u32 = 64;
+///
+/// 从 64 提到 128：13~16px 的 UI 中文笔画只有 1~2 屏幕像素宽，64px 基准要缩小
+/// 约 4.5 倍才落到屏幕上，距离场的量化误差与双线性插值会把笔画边缘抹成灰晕；
+/// 128px 基准把误差减半，边缘在屏幕空间仍是 ~1px，但核心是实心的。
+pub const SDF_BASE_PX: u32 = 128;
 
 /// 多分辨率 SDF 分级。单通道 SDF 若在基准分辨率上过度放大，笔画会变钝、
 /// 圆角会被抹平；按显示字号选"不小于它"的最小基准，绘制时只缩小不放大，
 /// 于是任意字号都有足够的距离场采样密度。
-pub const SDF_TIERS: [u32; 3] = [64, 128, 256];
+///
+/// 原先 `[64, 128, 256]` 让所有 13~16px 的正文都走 64 档，正是"字发虚"的主因。
+/// 现在最小档就是 128，超过 256px 的大字再升到 512。
+pub const SDF_TIERS: [u32; 3] = [128, 256, 512];
 
 /// 给显示字号选一档基准。超过最大档时退回最大档（仍比原来的单档好得多）。
 pub fn sdf_tier(display_px: f32) -> u32 {
@@ -76,12 +83,12 @@ fn edt_1d(f: &[f32]) -> Vec<f32> {
         z[k + 1] = INF;
     }
     k = 0;
-    for q in 0..n {
+    for (q, cell) in d.iter_mut().enumerate().take(n) {
         while z[k + 1] < q as f32 {
             k += 1;
         }
         let dx = q as f32 - v[k] as f32;
-        d[q] = dx * dx + f[v[k]];
+        *cell = dx * dx + f[v[k]];
     }
     d
 }
@@ -144,16 +151,19 @@ mod tests {
 
     #[test]
     fn tier_selection_never_upscales() {
-        assert_eq!(sdf_tier(1.0), 64);
-        assert_eq!(sdf_tier(16.0), 64);
-        assert_eq!(sdf_tier(64.0), 64);
-        assert_eq!(sdf_tier(65.0), 128);
+        // 13~16px 的 UI 正文也必须拿到 128 档：这是小字边缘不发虚的前提。
+        assert_eq!(sdf_tier(1.0), 128);
+        assert_eq!(sdf_tier(16.0), 128);
+        assert_eq!(sdf_tier(64.0), 128);
         assert_eq!(sdf_tier(128.0), 128);
+        assert_eq!(sdf_tier(129.0), 256);
         assert_eq!(sdf_tier(200.0), 256);
-        // 超过最大档时退回最大档（仍远好于单档 64）。
-        assert_eq!(sdf_tier(2000.0), 256);
-        for px in [1.0, 16.0, 64.0, 65.0, 200.0, 2000.0] {
-            assert!(sdf_tier(px) as f32 >= px.min(256.0), "tier < display: {px}");
+        assert_eq!(sdf_tier(256.0), 256);
+        assert_eq!(sdf_tier(257.0), 512);
+        // 超过最大档时退回最大档（仍远好于单档 128）。
+        assert_eq!(sdf_tier(2000.0), 512);
+        for px in [1.0, 16.0, 64.0, 128.0, 200.0, 512.0, 2000.0] {
+            assert!(sdf_tier(px) as f32 >= px.min(512.0), "tier < display: {px}");
         }
     }
 
@@ -167,7 +177,7 @@ mod tests {
     #[test]
     fn center_of_solid_block_is_far_inside() {
         // 8×8 全实心，margin=8：中心应接近 +8（饱和到 spread）。
-        let sdf = from_coverage(&vec![255u8; 64], 8, 8, 8);
+        let sdf = from_coverage(&[255u8; 64], 8, 8, 8);
         let (mw, mh) = (24, 24);
         assert_eq!(sdf.len(), mw * mh);
         assert_eq!(sdf[(8 + 4) * mw + 8 + 4], 255, "中心应为实心最内侧");
@@ -175,7 +185,7 @@ mod tests {
 
     #[test]
     fn outside_margin_is_negative() {
-        let sdf = from_coverage(&vec![255u8; 64], 8, 8, 8);
+        let sdf = from_coverage(&[255u8; 64], 8, 8, 8);
         let mw = 24;
         // 留白左上角离墨迹约 11px（对角），超出 spread，应编码为 0。
         assert_eq!(sdf[0], 0);

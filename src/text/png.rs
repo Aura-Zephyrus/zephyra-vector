@@ -67,7 +67,7 @@ impl Huffman {
     fn decode(&self, bits: &mut Bits<'_>) -> Option<u16> {
         let mut code = 0u32;
         for len in 1..=self.max_len {
-            code |= bits.read(1)? as u32;
+            code |= bits.read(1)?;
             if let Some(&(_, _, sym)) = self
                 .entries
                 .iter()
@@ -81,8 +81,8 @@ impl Huffman {
 }
 
 const LEN_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-    131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 const LEN_EXTRA: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
@@ -92,23 +92,23 @@ const DIST_BASE: [u16; 30] = [
     2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
 const DIST_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-    13, 13,
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
 ];
 
 fn fixed_tables() -> Option<(Huffman, Huffman)> {
     let mut lit = vec![0u8; 288];
-    for i in 0..144 {
-        lit[i] = 8;
+    for entry in lit.iter_mut().take(144) {
+        *entry = 8;
     }
-    for i in 144..256 {
-        lit[i] = 9;
+    for entry in lit.iter_mut().take(256).skip(144) {
+        *entry = 9;
     }
-    for i in 256..280 {
-        lit[i] = 7;
+    for entry in lit.iter_mut().take(280).skip(256) {
+        *entry = 7;
     }
-    for i in 280..288 {
-        lit[i] = 8;
+    for entry in lit.iter_mut().skip(280) {
+        *entry = 8;
     }
     Some((Huffman::new(&lit)?, Huffman::new(&[5u8; 32])?))
 }
@@ -117,7 +117,9 @@ fn dynamic_tables(bits: &mut Bits<'_>) -> Option<(Huffman, Huffman)> {
     let hlit = bits.read(5)? as usize + 257;
     let hdist = bits.read(5)? as usize + 1;
     let hclen = bits.read(4)? as usize + 4;
-    let order = [16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let order = [
+        16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
     let mut cl = [0u8; 19];
     for i in 0..hclen {
         cl[order[i]] = bits.read(3)? as u8;
@@ -196,9 +198,11 @@ fn inflate(data: &[u8]) -> Option<Vec<u8>> {
                         break;
                     } else {
                         let li = sym.checked_sub(257)?;
-                        let length = *LEN_BASE.get(li)? as usize + bits.read(LEN_EXTRA[li] as usize)? as usize;
+                        let length = *LEN_BASE.get(li)? as usize
+                            + bits.read(LEN_EXTRA[li] as usize)? as usize;
                         let ds = dist.decode(&mut bits)? as usize;
-                        let distance = *DIST_BASE.get(ds)? as usize + bits.read(DIST_EXTRA[ds] as usize)? as usize;
+                        let distance = *DIST_BASE.get(ds)? as usize
+                            + bits.read(DIST_EXTRA[ds] as usize)? as usize;
                         if distance == 0 || distance > out.len() {
                             return None;
                         }

@@ -4,7 +4,7 @@ use crate::core::Point;
 use crate::render::quad::kind;
 use crate::text::stack::FixedWidth;
 use crate::text::{
-    AbGlyphSource, ColorLayer, GlyphSource, TextEngine, TextRender, TextStyle, TextStack,
+    AbGlyphSource, ColorLayer, GlyphSource, TextEngine, TextRender, TextStack, TextStyle,
 };
 
 const EMOJI_FONT: &str = r"C:\Windows\Fonts\seguiemj.ttf";
@@ -21,8 +21,18 @@ fn colr_layers_are_parsed_from_real_emoji_font() {
     };
     // 在常见 emoji 里找一个确实带 COLR 分层的。
     let mut found: Option<(char, Vec<ColorLayer>)> = None;
-    for cp in [0x1F600u32, 0x1F601, 0x1F602, 0x1F603, 0x2764, 0x1F44D, 0x1F600 + 100] {
-        let Some(ch) = char::from_u32(cp) else { continue };
+    for cp in [
+        0x1F600u32,
+        0x1F601,
+        0x1F602,
+        0x1F603,
+        0x2764,
+        0x1F44D,
+        0x1F600 + 100,
+    ] {
+        let Some(ch) = char::from_u32(cp) else {
+            continue;
+        };
         let gid = src.glyph_id(ch);
         if let Some(layers) = src.color_layers(gid) {
             found = Some((ch, layers.to_vec()));
@@ -50,7 +60,9 @@ fn color_glyph_is_one_exact_rgba_quad() {
     };
     let mut colored = None;
     for cp in [0x1F600u32, 0x1F601, 0x1F602, 0x2764, 0x1F44D] {
-        let Some(ch) = char::from_u32(cp) else { continue };
+        let Some(ch) = char::from_u32(cp) else {
+            continue;
+        };
         let gid = src.glyph_id(ch);
         if src.color_layers(gid).is_some() {
             colored = Some(ch);

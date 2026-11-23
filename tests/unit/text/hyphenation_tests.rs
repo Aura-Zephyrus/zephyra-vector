@@ -1,7 +1,7 @@
 //! C4：规则连字符（hyphenation）的回归测试。
 
 use crate::text::stack::FixedWidth;
-use crate::text::{hyphenation_opportunities, TextEngine, TextStyle, TextStack};
+use crate::text::{hyphenation_opportunities, TextEngine, TextStack, TextStyle};
 
 #[test]
 fn syllable_breaks_are_found_in_latin_words() {
@@ -28,5 +28,9 @@ fn hyphen_is_inserted_only_at_syllable_break() {
     assert_eq!(last_of(&a), '-' as u32, "断词行尾应有连字符");
     assert_ne!(last_of(&b), '-' as u32, "未开启时不应有连字符");
     // "win-" 共 4 个字符 × 10px，正好 40。
-    assert!((a.lines[0].width - 40.0).abs() < 0.01, "{}", a.lines[0].width);
+    assert!(
+        (a.lines[0].width - 40.0).abs() < 0.01,
+        "{}",
+        a.lines[0].width
+    );
 }

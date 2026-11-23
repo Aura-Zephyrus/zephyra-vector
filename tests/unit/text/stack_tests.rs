@@ -15,6 +15,52 @@ fn stack(advance: f32) -> TextStack<FixedWidth> {
 /// 'h' 与 'e' 顶相同、底差一个字高，descender 整个消失。
 /// `FixedWidth` 的 offset 恒 0，测不出这条；所以用 `VaryingOffset`。
 #[test]
+fn small_text_gets_stem_darkening_but_large_text_does_not() {
+    use crate::paint::GlyphMask;
+    for size in [11.0f32, 13.0, 16.0, 20.0] {
+        let mut s = stack(10.0);
+        let st = TextStyle {
+            size,
+            ..Default::default()
+        };
+        let shaped = s.shape("中", &st, None);
+        let (_t, quads) = s.glyph_quads(&shaped, Point::ZERO, &st).unwrap();
+        let GlyphMask::Msdf { embolden, .. } = quads[0].mask else {
+            panic!("默认应为灰度 MSDF");
+        };
+        assert!(
+            (embolden - SMALL_TEXT_EMBOLDEN).abs() < 1e-5,
+            "size={size} 应有小字补墨，实得 {embolden}"
+        );
+    }
+    let big = TextStyle {
+        size: 40.0,
+        ..Default::default()
+    };
+    let mut s = stack(10.0);
+    let shaped = s.shape("中", &big, None);
+    let (_t, quads) = s.glyph_quads(&shaped, Point::ZERO, &big).unwrap();
+    let GlyphMask::Msdf { embolden, .. } = quads[0].mask else {
+        panic!("默认应为灰度 MSDF");
+    };
+    assert_eq!(embolden, 0.0, "大字不应加粗");
+
+    // 显式设置必须优先，不能被默认补墨覆盖。
+    let explicit = TextStyle {
+        size: 13.0,
+        embolden: Some(0.0),
+        ..Default::default()
+    };
+    let mut s = stack(10.0);
+    let shaped = s.shape("中", &explicit, None);
+    let (_t, quads) = s.glyph_quads(&shaped, Point::ZERO, &explicit).unwrap();
+    let GlyphMask::Msdf { embolden, .. } = quads[0].mask else {
+        panic!("默认应为灰度 MSDF");
+    };
+    assert_eq!(embolden, 0.0, "显式 embolden 必须优先");
+}
+
+#[test]
 fn glyphs_on_one_line_share_a_baseline() {
     let mut s = TextStack::new(VaryingOffset {
         advance: 10.0,
@@ -228,6 +274,91 @@ fn eviction_produces_non_overlapping_uvs() {
     }
 }
 
+/// 回归：`stack.rs:765` 的 debug_assert 崩溃不是"断言写太严"，而是 shelf 打包器
+/// 真把字形放到了画布外。用**混合高度**的字形 + 小图集反复触发淘汰/重排，
+/// 每次都检查所有 quad 的 uv 仍在 [0,1]、且指向本帧图集里的非空像素
+/// （= 像素与 uv 同版，没有旧布局残留）。
+#[test]
+fn mixed_height_eviction_never_emits_out_of_bounds_or_stale_uvs() {
+    struct MixedHeight;
+    impl GlyphSource for MixedHeight {
+        fn glyph_id(&mut self, ch: char) -> u32 {
+            ch as u32
+        }
+        fn advance(&mut self, _glyph_id: u32, _px_size: f32) -> f32 {
+            10.0
+        }
+        fn rasterize(&mut self, glyph_id: u32, _px_size: u32) -> Option<AtlasRaster> {
+            // 高度交替：正是旧 place() 只在横向放不下时换行会越界的那一类输入。
+            let w = 8u32;
+            let h = 6 + (glyph_id % 5) * 7;
+            let ink = vec![255u8; (w * h) as usize];
+            Some(AtlasRaster {
+                offset: Point::ZERO,
+                width: w,
+                height: h,
+                sdf: from_coverage(&ink, w, h, SDF_PADDING),
+                spread: SDF_SPREAD,
+                base_px: 64.0,
+                is_bitmap: false,
+            })
+        }
+        fn font_id(&self) -> u32 {
+            0
+        }
+    }
+
+    let mut s = TextStack::with_atlas_size(MixedHeight, 128);
+    let style = TextStyle {
+        size: 14.0,
+        ..Default::default()
+    };
+    let mut saw_repack = false;
+    let mut last_rev = s.atlas_revision();
+    for batch in 0..6u32 {
+        let text: String = (0..40u32)
+            .map(|i| char::from_u32('一' as u32 + batch * 40 + i).unwrap())
+            .collect();
+        let shaped = s.shape(&text, &style, None);
+        let (_texture, quads) = s
+            .glyph_quads(&shaped, Point::ZERO, &style)
+            .expect("有字形来源时不该返回 None");
+        assert!(!quads.is_empty(), "批次 {batch} 应有可见字形");
+
+        let side = s.atlas().size() as usize;
+        let pixels = s.atlas().pixels();
+        for (k, q) in quads.iter().enumerate() {
+            assert!(
+                q.uv.x >= 0.0 && q.uv.y >= 0.0,
+                "批次 {batch} 字形 {k} uv 为负: {:?}",
+                q.uv
+            );
+            assert!(
+                q.uv.x + q.uv.width <= 1.0 + 1e-4 && q.uv.y + q.uv.height <= 1.0 + 1e-4,
+                "批次 {batch} 字形 {k} uv 越出图集边界（旧实现在此崩溃）: {:?}",
+                q.uv
+            );
+            // uv 中心必须落在本帧图集的非空像素上：若缓存的是旧版 uv，
+            // 重排后这里会指到空格或邻字的留白。
+            let px = ((q.uv.x + q.uv.width * 0.5) * side as f32) as usize;
+            let py = ((q.uv.y + q.uv.height * 0.5) * side as f32) as usize;
+            assert!(px < side && py < side, "批次 {batch} 字形 {k} uv 采样越界");
+            assert!(
+                pixels[(py * side + px) * 4] > 0,
+                "批次 {batch} 字形 {k} 的 uv 指向空像素（与图集像素版本不一致）"
+            );
+        }
+        if s.atlas_revision() != last_rev {
+            saw_repack = true;
+            last_rev = s.atlas_revision();
+        }
+    }
+    assert!(
+        saw_repack,
+        "本测试必须真的触发过图集重排，否则没测到淘汰路径"
+    );
+}
+
 #[test]
 fn glyph_quads_have_normalized_uvs() {
     let mut s = stack(10.0);
@@ -328,11 +459,11 @@ fn font_size_is_forwarded_not_inferred() {
             .glyph_quads(&shaped, Point::new(0.0, 0.0), &style)
             .expect("有字体时应有字形四边形");
         assert!(!quads.is_empty());
-        // 替身在基准分辨率画 `base/2` 见方的墨；四边形覆盖墨 + 两圈 SDF 留白，
-        // 再按 显示字号 / 基准字号 缩放。
-        let ink = (crate::text::SDF_BASE_PX / 2) as f32;
-        let expect =
-            (ink + 2.0 * crate::text::SDF_PADDING as f32) * px / crate::text::SDF_BASE_PX as f32;
+        // FixedWidth 替身固定画 32px 见方的墨（不随 SDF 档位变）；四边形覆盖
+        // 墨 + 两圈 SDF 留白，再按 显示字号 / 替身基准字号 (64) 缩放。
+        let ink = 32.0f32;
+        let base = 64.0f32;
+        let expect = (ink + 2.0 * crate::text::SDF_PADDING as f32) * px / base;
         assert_eq!(
             quads[0].dst.height, expect,
             "字号 {px} 时四边形高度应为 {expect} —— 若与字号无关，说明缩放没生效"

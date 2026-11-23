@@ -44,11 +44,26 @@ pub use text::ab_glyph_source::{
 pub use text::{from_font_file_set, from_system_font_set, FontMeta, FontSet};
 
 #[cfg(test)]
+#[path = "../tests/unit/core_color_over_tests.rs"]
+mod core_color_over_tests;
+#[cfg(test)]
+#[path = "../tests/unit/core_debug_tests.rs"]
+mod core_debug_tests;
+#[cfg(test)]
+#[path = "../tests/unit/core_rect_tests.rs"]
+mod core_rect_tests;
+#[cfg(test)]
+#[path = "../tests/unit/filter_decoration_outset_tests.rs"]
+mod filter_decoration_outset_tests;
+#[cfg(test)]
 #[path = "../tests/unit/geom_tests.rs"]
 mod geom_tests;
 #[cfg(test)]
 #[path = "../tests/unit/icon_tests.rs"]
 mod icon_tests;
+#[cfg(test)]
+#[path = "../tests/unit/lcd_range_tests.rs"]
+mod lcd_range_tests;
 #[cfg(test)]
 #[path = "../tests/unit/migrated_geometry_tests.rs"]
 mod migrated_geometry_tests;
@@ -62,23 +77,8 @@ mod migrated_text_roundtrip;
 #[path = "../tests/unit/nv12_tests.rs"]
 mod nv12_tests;
 #[cfg(test)]
-#[path = "../tests/unit/shader_sync_tests.rs"]
-mod shader_sync_tests;
-#[cfg(test)]
-#[path = "../tests/unit/core_color_over_tests.rs"]
-mod core_color_over_tests;
-#[cfg(test)]
-#[path = "../tests/unit/core_rect_tests.rs"]
-mod core_rect_tests;
-#[cfg(test)]
-#[path = "../tests/unit/core_debug_tests.rs"]
-mod core_debug_tests;
-#[cfg(test)]
 #[path = "../tests/unit/paint_bounds_tests.rs"]
 mod paint_bounds_tests;
 #[cfg(test)]
-#[path = "../tests/unit/filter_decoration_outset_tests.rs"]
-mod filter_decoration_outset_tests;
-#[cfg(test)]
-#[path = "../tests/unit/lcd_range_tests.rs"]
-mod lcd_range_tests;
+#[path = "../tests/unit/shader_sync_tests.rs"]
+mod shader_sync_tests;

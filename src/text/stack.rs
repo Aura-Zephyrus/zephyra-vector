@@ -23,47 +23,64 @@ use crate::paint::{GlyphMask, GlyphQuad, TextureRef};
 use super::{
     atlas::AtlasRaster,
     hyphenation_opportunities, line_break_opportunities,
-    sdf::{from_coverage, sdf_tier, SDF_BASE_PX, SDF_PADDING, SDF_SPREAD},
-    FontMetrics, GlyphAtlas, GlyphSource, Line, PlacedGlyph, ShapedText, TextAlign, TextDecorationMode,
-    TextDecorationStyle, TextRender, TextStyle,
+    sdf::{from_coverage, sdf_tier, SDF_PADDING, SDF_SPREAD},
+    FontMetrics, GlyphAtlas, GlyphSource, Line, PlacedGlyph, ShapedText, TextAlign,
+    TextDecorationMode, TextDecorationStyle, TextRender, TextStyle,
 };
 
 /// 默认行高倍数。字体自带值缺失时用它。
 pub const DEFAULT_LINE_HEIGHT: f32 = 1.2;
 
+/// 小字默认"墨量补偿"（SDF 值域，不是屏幕像素）。
+///
+/// 无 hinting 的轮廓栅格化在 13~16px 下，CJK 笔画常只有 1~2 个屏幕像素宽；
+/// SDF 的平滑过渡会把这么细的笔画整段冲淡成灰， Core 侧看不到实心笔芯 ——
+/// 这正是"发虚、灰晕"的观感来源。DirectWrite/ClearType 会做等价的
+/// stem darkening：把覆盖率略往实心方向偏，让细笔画在屏幕上仍有硬核心。
+///
+/// 只在调用方**没有**显式给 embolden（且字形本身也不是合成粗体）时补这一档；
+/// 大字号本身笔芯足够厚，不需要也不该加粗。
+pub const SMALL_TEXT_EMBOLDEN: f32 = 0.2;
+
+/// 需要补墨的显示字号上限（DIP）。超过这个字号，笔画天然够粗。
+pub const STEM_DARKEN_MAX_PX: f32 = 24.0;
+
+/// 计算这一帧、这个字形的有效 embolden。
+fn effective_embolden(style: &TextStyle, glyph_embolden: f32, display_px: f32) -> f32 {
+    if let Some(v) = style.embolden {
+        return v;
+    }
+    if glyph_embolden != 0.0 || display_px > STEM_DARKEN_MAX_PX {
+        return glyph_embolden;
+    }
+    SMALL_TEXT_EMBOLDEN
+}
+
 /// 解析最终行高，优先级：显式倍数 > strut > 字体真实度量 > 经验值。
 ///
 /// 对应 Skia：显式倍数相当于调用方直接给行高；`strut` 相当于 `SkStrutStyle`；
 /// 再往下就是 `SkFontMetrics` 的 `fAscent - fDescent + fLeading`。
-pub fn resolved_line_height(
-    style: &TextStyle,
-    px_size: f32,
-    metrics: Option<FontMetrics>,
-) -> f32 {
+pub fn resolved_line_height(style: &TextStyle, px_size: f32, metrics: Option<FontMetrics>) -> f32 {
     if let Some(mul) = style.line_height {
         return mul * px_size;
     }
     if let Some(strut) = style.strut {
         let m = metrics.unwrap_or_default();
         let half = DEFAULT_LINE_HEIGHT * px_size * 0.5;
-        let ascent = strut
-            .ascent
-            .unwrap_or(if strut.force {
-                half
-            } else if m.ascent > 0.0 {
-                m.ascent
-            } else {
-                half
-            });
-        let descent = strut
-            .descent
-            .unwrap_or(if strut.force {
-                half
-            } else if m.descent < 0.0 {
-                -m.descent
-            } else {
-                half
-            });
+        let ascent = strut.ascent.unwrap_or(if strut.force {
+            half
+        } else if m.ascent > 0.0 {
+            m.ascent
+        } else {
+            half
+        });
+        let descent = strut.descent.unwrap_or(if strut.force {
+            half
+        } else if m.descent < 0.0 {
+            -m.descent
+        } else {
+            half
+        });
         let leading = strut
             .leading
             .unwrap_or(if strut.force { 0.0 } else { m.leading });
@@ -74,7 +91,6 @@ pub fn resolved_line_height(
         _ => DEFAULT_LINE_HEIGHT * px_size,
     }
 }
-
 
 /// 往 `quads` 追加一段装饰线，按样式拆成若干 RECT 四边形。
 ///
@@ -155,15 +171,17 @@ fn ensure_glyph<S: GlyphSource>(
     if atlas.touch(font_id, glyph_id, px).is_some() {
         return;
     }
-    let r = source.rasterize_in(font_id, glyph_id, px).unwrap_or(AtlasRaster {
-        offset: Point::new(0.0, 0.0),
-        width: 0,
-        height: 0,
-        sdf: Vec::new(),
-        spread: SDF_SPREAD,
-        base_px: px as f32,
-        is_bitmap: false,
-    });
+    let r = source
+        .rasterize_in(font_id, glyph_id, px)
+        .unwrap_or(AtlasRaster {
+            offset: Point::new(0.0, 0.0),
+            width: 0,
+            height: 0,
+            sdf: Vec::new(),
+            spread: SDF_SPREAD,
+            base_px: px as f32,
+            is_bitmap: false,
+        });
     atlas.get_or_insert(font_id, glyph_id, px, Some(r));
 }
 
@@ -303,7 +321,11 @@ impl<S: GlyphSource> TextStack<S> {
                         let (font_id, id) = self.source.glyph_in(ch, style);
                         self.source.advance_in(font_id, id, px_size)
                             + style.letter_spacing
-                            + if ch.is_whitespace() { style.word_spacing } else { 0.0 }
+                            + if ch.is_whitespace() {
+                                style.word_spacing
+                            } else {
+                                0.0
+                            }
                     })
                     .sum();
                 cluster_widths.push(width);
@@ -385,8 +407,7 @@ impl<S: GlyphSource> TextStack<S> {
                             .is_some_and(char::is_whitespace);
                         // 字间距按字素簇而不是按字形：连字合成的多个字符只算一次。
                         let spacing = if seen_clusters.insert(g.cluster.start) {
-                            style.letter_spacing
-                                + if is_space { style.word_spacing } else { 0.0 }
+                            style.letter_spacing + if is_space { style.word_spacing } else { 0.0 }
                         } else {
                             0.0
                         };
@@ -794,15 +815,15 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                             GlyphMask::ColorRgba
                         } else {
                             match style.lcd {
-                            Some(order) => GlyphMask::LcdMsdf {
-                                w,
-                                embolden: style.embolden.unwrap_or(g.embolden),
-                                order,
-                            },
-                            None => GlyphMask::Msdf {
-                                w,
-                                embolden: style.embolden.unwrap_or(g.embolden),
-                            },
+                                Some(order) => GlyphMask::LcdMsdf {
+                                    w,
+                                    embolden: effective_embolden(style, g.embolden, display_px),
+                                    order,
+                                },
+                                None => GlyphMask::Msdf {
+                                    w,
+                                    embolden: effective_embolden(style, g.embolden, display_px),
+                                },
                             }
                         },
                         rotation: g.rotation,
@@ -847,8 +868,8 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                 );
                 s.color = Some(shadow.color);
                 if shadow.blur_sigma > 0.0 {
-                    let extra = (shadow.blur_sigma * q.mask.w() / crate::render::quad::AA_BAND)
-                        .min(0.25);
+                    let extra =
+                        (shadow.blur_sigma * q.mask.w() / crate::render::quad::AA_BAND).min(0.25);
                     if extra > 0.0 {
                         s.mask = match q.mask {
                             GlyphMask::Sdf { w } => GlyphMask::Sdf { w: w + extra },
@@ -896,13 +917,11 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                 .max(0.5);
             let thickness =
                 (base_thickness * style.decoration_thickness_multiplier.max(0.05)).max(0.25);
-            let underline_offset = style
-                .decoration_offset
-                .unwrap_or_else(|| {
-                    metrics
-                        .and_then(|m| (m.underline_position > 0.0).then_some(m.underline_position))
-                        .unwrap_or(display_px * 0.12)
-                });
+            let underline_offset = style.decoration_offset.unwrap_or_else(|| {
+                metrics
+                    .and_then(|m| (m.underline_position > 0.0).then_some(m.underline_position))
+                    .unwrap_or(display_px * 0.12)
+            });
             for line in &shaped.lines {
                 let Some(x0) = line
                     .glyphs
@@ -932,8 +951,7 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                     // （通常为负），所以直接相加；字体没给表时退回原来的经验值。
                     let strike_offset = metrics
                         .and_then(|m| {
-                            (m.strikethrough_position != 0.0)
-                                .then_some(m.strikethrough_position)
+                            (m.strikethrough_position != 0.0).then_some(m.strikethrough_position)
                         })
                         .unwrap_or(-display_px * 0.30);
                     ys.push(baseline_y + strike_offset);
@@ -1017,8 +1035,10 @@ impl GlyphSource for FixedWidth {
     /// 空白字形（空格）的路径由 `space_advances_but_renders_nothing` 那类断言覆盖：
     /// 它需要"有步进、无位图"，而本替身不区分字符。
     fn rasterize(&mut self, _glyph_id: u32, px_size: u32) -> Option<AtlasRaster> {
-        // 画一个基准尺寸一半的实心块 —— 有位图，于是整条 `glyph_quads` 路径可测。
-        let n = (px_size / 2).max(1);
+        // 画一个固定 32px 的实心块 —— 有位图，于是整条 `glyph_quads` 路径可测。
+        // 固定尺寸（而不是 px_size/2）让替身几何不随 SDF 档位 [128,256,512] 的
+        // 调整漂移：淘汰测试按"160px 图集装得下几个字形"算容量，依赖这个尺寸。
+        let n = 32.min(px_size.max(1));
         let ink = vec![255u8; (n * n) as usize];
         Some(AtlasRaster {
             offset: Point::new(0.0, 0.0),
@@ -1026,7 +1046,9 @@ impl GlyphSource for FixedWidth {
             height: n,
             sdf: from_coverage(&ink, n, n, SDF_PADDING),
             spread: SDF_SPREAD,
-            base_px: SDF_BASE_PX as f32,
+            // 固定 64：替身几何断言（四边形尺寸、图集容量）写死于此，不能跟着
+            // 生产环境的 SDF_BASE_PX (128) 改动。
+            base_px: 64.0,
             is_bitmap: false,
         })
     }
@@ -1078,7 +1100,9 @@ impl GlyphSource for VaryingOffset {
             height: h,
             sdf: from_coverage(&ink, w, h, SDF_PADDING),
             spread: SDF_SPREAD,
-            base_px: SDF_BASE_PX as f32,
+            // 固定 64：替身的几何断言（基线/descender 相对位置）写于此，不能跟着
+            // 生产环境的 SDF_BASE_PX (128) 改动，否则 quad 尺寸整体减半。
+            base_px: 64.0,
             is_bitmap: false,
         })
     }

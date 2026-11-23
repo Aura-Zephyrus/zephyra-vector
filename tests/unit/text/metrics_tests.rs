@@ -20,11 +20,17 @@ fn real_font_reports_hhea_and_underline_metrics() {
     let m = src.metrics(20.0).expect("真实字体应给出度量");
     assert!(m.ascent > 0.0, "升部应为正: {m:?}");
     assert!(m.descent < 0.0, "降部应为负: {m:?}");
-    assert!(m.ascent > m.x_height && m.x_height > 0.0, "升部应高于 x 高度: {m:?}");
+    assert!(
+        m.ascent > m.x_height && m.x_height > 0.0,
+        "升部应高于 x 高度: {m:?}"
+    );
     assert!(m.cap_height > m.x_height, "大写高度应高于 x 高度: {m:?}");
     assert!(m.underline_thickness > 0.0, "应有下划线粗细: {m:?}");
     assert!(m.underline_position > 0.0, "下划线应在基线下方: {m:?}");
-    assert!(m.line_height() > 20.0, "20px 字体的自然行高应大于字号: {m:?}");
+    assert!(
+        m.line_height() > 20.0,
+        "20px 字体的自然行高应大于字号: {m:?}"
+    );
 }
 
 #[test]
@@ -36,7 +42,10 @@ fn strut_overrides_font_metrics_and_explicit_height_wins() {
         ..Default::default()
     };
     // 无 strut：用真实度量。
-    assert_eq!(resolved_line_height(&TextStyle::default(), 20.0, Some(metrics)), 22.0);
+    assert_eq!(
+        resolved_line_height(&TextStyle::default(), 20.0, Some(metrics)),
+        22.0
+    );
 
     // 显式倍数最高优先级。
     let mut style = TextStyle {

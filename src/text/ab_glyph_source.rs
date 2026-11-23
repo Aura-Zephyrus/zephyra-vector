@@ -66,6 +66,9 @@ use crate::text::{AtlasRaster, ColorLayer, FontMetrics, GlyphSource, TextStack, 
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, VariableFont};
 use rustybuzz::ttf_parser::Tag;
 
+/// 层字形覆盖率缓存条目：(width, height, coverage bytes, origin)。
+type LayerCoverage = (u32, u32, Vec<u8>, Point);
+
 /// 四字节 OpenType tag 的两种表示（用户 API 用 u32，rustybuzz 用 `[u8; 4]`）。
 fn feature_tag_bytes(name: &str) -> [u8; 4] {
     let b = name.as_bytes();
@@ -123,6 +126,10 @@ impl AbGlyphSource {
     }
 
     /// 原始字体字节（供回退链查询 cmap 覆盖、重建 rustybuzz face）。
+    // 有意保留的调试 / 回退链入口：当前 cmap 覆盖与 face 重建都走
+    // `self.font.as_slice()` 直接取字节，故此封装暂未被调用，但后续
+    // 后端桥接需要它，不应删除。
+    #[allow(dead_code)]
     pub(crate) fn font_bytes(&self) -> &[u8] {
         self.font.as_slice()
     }
@@ -202,7 +209,12 @@ impl AbGlyphSource {
             }
             coverage[ay * w as usize + ax] = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         });
-        Some((w, h, coverage, Point::new(bounds.min.x.floor(), bounds.min.y.floor())))
+        Some((
+            w,
+            h,
+            coverage,
+            Point::new(bounds.min.x.floor(), bounds.min.y.floor()),
+        ))
     }
 
     /// COLR paint graph 精确合成：渐变、变换、裁剪、层混合全部在栅格化时求值，
@@ -231,26 +243,21 @@ impl AbGlyphSource {
         );
 
         // 覆盖率按层字形缓存（同一字形可能出现在多层）。
-        let mut cache: HashMap<u32, Option<(u32, u32, Vec<u8>, Point)>> = HashMap::new();
+        let mut cache: HashMap<u32, Option<LayerCoverage>> = HashMap::new();
         for layer in &layers {
-            if !cache.contains_key(&layer.glyph_id) {
-                let cov = self.coverage_for(layer.glyph_id, px);
-                cache.insert(layer.glyph_id, cov);
-            }
+            cache
+                .entry(layer.glyph_id)
+                .or_insert_with(|| self.coverage_for(layer.glyph_id, px));
         }
-        let cov_map: HashMap<u32, (u32, u32, Vec<u8>, Point)> = cache
+        let cov_map: HashMap<u32, LayerCoverage> = cache
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))
             .collect();
 
-        let (w, h, rgba) = compose_color_layers(
-            &layers,
-            out_rect,
-            px,
-            upem,
-            SDF_PADDING,
-            |gid, _px| cov_map.get(&gid).cloned(),
-        )?;
+        let (w, h, rgba) =
+            compose_color_layers(&layers, out_rect, px, upem, SDF_PADDING, |gid, _px| {
+                cov_map.get(&gid).cloned()
+            })?;
         Some(AtlasRaster {
             offset: Point::new(out_rect.x, out_rect.y),
             // compose 返回的 w/h 已含留白；AtlasRaster 的 width/height 只记墨迹。
@@ -375,7 +382,11 @@ impl AbGlyphSource {
         .map(|tag| rustybuzz::Feature::new(Tag::from_bytes(&feature_tag_bytes(tag)), 1, ..))
         .collect();
         for &(tag, value) in user_features {
-            features.push(rustybuzz::Feature::new(Tag::from_bytes(&tag.to_be_bytes()), value, ..));
+            features.push(rustybuzz::Feature::new(
+                Tag::from_bytes(&tag.to_be_bytes()),
+                value,
+                ..,
+            ));
         }
 
         let mut buffer = rustybuzz::UnicodeBuffer::new();
@@ -510,8 +521,8 @@ pub fn from_font_file(path: &str) -> (TextStack<AbGlyphSource>, String) {
                     font_id: u32::MAX,
                     color_cache: RefCell::new(HashMap::new()),
                     applied_variations: Vec::new(),
-            palette: 0,
-            coverage_cache: RefCell::new(HashMap::new()),
+                    palette: 0,
+                    coverage_cache: RefCell::new(HashMap::new()),
                 }),
                 format!("字体 {path} 解析失败（{e}），已退回无文本模式"),
             ),
@@ -522,8 +533,8 @@ pub fn from_font_file(path: &str) -> (TextStack<AbGlyphSource>, String) {
                 font_id: u32::MAX,
                 color_cache: RefCell::new(HashMap::new()),
                 applied_variations: Vec::new(),
-            palette: 0,
-            coverage_cache: RefCell::new(HashMap::new()),
+                palette: 0,
+                coverage_cache: RefCell::new(HashMap::new()),
             }),
             format!("字体 {path} 是空文件，已退回无文本模式"),
         ),
@@ -533,8 +544,8 @@ pub fn from_font_file(path: &str) -> (TextStack<AbGlyphSource>, String) {
                 font_id: u32::MAX,
                 color_cache: RefCell::new(HashMap::new()),
                 applied_variations: Vec::new(),
-            palette: 0,
-            coverage_cache: RefCell::new(HashMap::new()),
+                palette: 0,
+                coverage_cache: RefCell::new(HashMap::new()),
             }),
             format!("读不到字体 {path}（{e}），已退回无文本模式"),
         ),

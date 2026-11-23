@@ -24,6 +24,9 @@ use rustybuzz::ttf_parser::{Face, GlyphId, RgbaColor, Tag, Transform};
 use crate::core::{Color, Rect};
 use crate::filter::BlendMode;
 
+/// 尚未配对的层：glyph id + 可选变换 / 裁剪 / 混合模式。
+type PendingLayer = (u32, Option<[f32; 6]>, Option<Rect>, Option<BlendMode>);
+
 /// 渐变的延展方式（COLR `GradientExtend`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GradientExtend {
@@ -111,12 +114,7 @@ fn to_matrix(t: Transform) -> [f32; 6] {
 }
 
 fn clip_to_rect(c: ClipBox) -> Rect {
-    Rect::new(
-        c.x_min,
-        -c.y_max,
-        c.x_max - c.x_min,
-        c.y_max - c.y_min,
-    )
+    Rect::new(c.x_min, -c.y_max, c.x_max - c.x_min, c.y_max - c.y_min)
 }
 
 fn blend_from(mode: CompositeMode) -> Option<BlendMode> {
@@ -139,12 +137,10 @@ fn blend_from(mode: CompositeMode) -> Option<BlendMode> {
     })
 }
 
-fn collect_stops<'a>(
+fn collect_stops(
     stops: impl Iterator<Item = rustybuzz::ttf_parser::colr::ColorStop>,
 ) -> Vec<(f32, Color)> {
-    let mut v: Vec<_> = stops
-        .map(|s| (s.stop_offset, rgba(s.color)))
-        .collect();
+    let mut v: Vec<_> = stops.map(|s| (s.stop_offset, rgba(s.color))).collect();
     v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     v
 }
@@ -169,7 +165,7 @@ fn representative(stops: &[(f32, Color)]) -> Color {
 /// 收集 `paint_color_glyph` 回调出的「轮廓 + 颜色 + 变换/裁剪」。
 struct LayerPainter<'a> {
     layers: Vec<ColorLayer>,
-    pending: Option<(u32, Option<[f32; 6]>, Option<Rect>, Option<BlendMode>)>,
+    pending: Option<PendingLayer>,
     transforms: Vec<[f32; 6]>,
     clips: Vec<Rect>,
     palette: u16,
@@ -203,7 +199,12 @@ impl<'a> Painter<'a> for LayerPainter<'a> {
                 let stops = collect_stops(g.stops(self.palette, &[]));
                 let gp = GradientPaint {
                     kind: GradientKind::Linear {
-                        x0: g.x0, y0: g.y0, x1: g.x1, y1: g.y1, x2: g.x2, y2: g.y2,
+                        x0: g.x0,
+                        y0: g.y0,
+                        x1: g.x1,
+                        y1: g.y1,
+                        x2: g.x2,
+                        y2: g.y2,
                     },
                     extend: extend_of(g.extend),
                     stops: stops.clone(),
@@ -214,7 +215,12 @@ impl<'a> Painter<'a> for LayerPainter<'a> {
                 let stops = collect_stops(g.stops(self.palette, &[]));
                 let gp = GradientPaint {
                     kind: GradientKind::Radial {
-                        x0: g.x0, y0: g.y0, r0: g.r0, x1: g.x1, y1: g.y1, r1: g.r1,
+                        x0: g.x0,
+                        y0: g.y0,
+                        r0: g.r0,
+                        x1: g.x1,
+                        y1: g.y1,
+                        r1: g.r1,
                     },
                     extend: extend_of(g.extend),
                     stops: stops.clone(),
@@ -225,7 +231,10 @@ impl<'a> Painter<'a> for LayerPainter<'a> {
                 let stops = collect_stops(g.stops(self.palette, &[]));
                 let gp = GradientPaint {
                     kind: GradientKind::Sweep {
-                        cx: g.center_x, cy: g.center_y, start: g.start_angle, end: g.end_angle,
+                        cx: g.center_x,
+                        cy: g.center_y,
+                        start: g.start_angle,
+                        end: g.end_angle,
                     },
                     extend: extend_of(g.extend),
                     stops: stops.clone(),
@@ -249,7 +258,9 @@ impl<'a> Painter<'a> for LayerPainter<'a> {
         // PaintGlyph 的语义：outline_glyph 之后紧跟 push_clip，把当前轮廓的
         // 边界作为后续 paint 的裁剪区。用字形 bbox 实现（OpenType 要求裁剪到
         // 轮廓本身；bbox 是保守近似，但比早先完全不裁剪准确得多）。
-        let Some((gid, ..)) = self.pending.as_ref() else { return };
+        let Some((gid, ..)) = self.pending.as_ref() else {
+            return;
+        };
         if let Ok(face) = Face::parse(self.font_bytes, 0) {
             if let Some(b) = face.glyph_bounding_box(GlyphId(*gid as u16)) {
                 self.clips.push(Rect::new(
@@ -287,11 +298,13 @@ impl<'a> Painter<'a> for LayerPainter<'a> {
 }
 
 /// 按需解析**单个** glyph 的 COLR 分层（v0 与 v1）。
-pub fn parse_color_glyph(font_bytes: &[u8], glyph_id: u32, palette: u16) -> Option<Vec<ColorLayer>> {
+pub fn parse_color_glyph(
+    font_bytes: &[u8],
+    glyph_id: u32,
+    palette: u16,
+) -> Option<Vec<ColorLayer>> {
     let face = Face::parse(font_bytes, 0).ok()?;
-    if face.raw_face().table(Tag::from_bytes(b"COLR")).is_none() {
-        return None;
-    }
+    face.raw_face().table(Tag::from_bytes(b"COLR"))?;
     let mut painter = LayerPainter {
         layers: Vec::new(),
         pending: None,

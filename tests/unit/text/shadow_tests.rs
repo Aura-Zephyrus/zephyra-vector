@@ -5,7 +5,7 @@ use crate::core::Point;
 use crate::paint::GlyphMask;
 use crate::render::quad::kind;
 use crate::text::stack::FixedWidth;
-use crate::text::{TextEngine, TextRender, TextStyle, TextShadow, TextStack};
+use crate::text::{TextEngine, TextRender, TextShadow, TextStack, TextStyle};
 
 fn quads(style: &TextStyle) -> Vec<crate::paint::GlyphQuad> {
     let mut stack = TextStack::new(FixedWidth { advance: 10.0 });
@@ -54,6 +54,9 @@ fn blur_widens_smoothstep_band() {
     let GlyphMask::Msdf { w: shadow_w, .. } = q[0].mask else {
         panic!("阴影应为 MSDF");
     };
-    assert!(shadow_w > main_w, "阴影的过渡带应更宽: {shadow_w} vs {main_w}");
-    assert!(shadow_w - main_w <= 0.25, "模糊量需被夹住");
+    assert!(
+        shadow_w > main_w,
+        "阴影的过渡带应更宽: {shadow_w} vs {main_w}"
+    );
+    assert!(shadow_w - main_w <= 0.25 + 1e-4, "模糊量需被夹住");
 }

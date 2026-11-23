@@ -4,7 +4,7 @@ use std::cell::RefCell;
 
 use crate::core::Point;
 use crate::text::stack::FixedWidth;
-use crate::text::{AtlasRaster, GlyphSource, ShapedRun, TextEngine, TextStyle, TextStack};
+use crate::text::{AtlasRaster, GlyphSource, ShapedRun, TextEngine, TextStack, TextStyle};
 
 /// 记录 `shape` 收到的样式，验证 features 真的透传到字形来源。
 #[derive(Debug, Default)]

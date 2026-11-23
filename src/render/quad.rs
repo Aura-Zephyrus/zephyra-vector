@@ -1784,9 +1784,7 @@ pub fn expand_range_translated_into(
                     );
                     // 逐字形颜色覆盖（文字阴影的副本用它拿独立颜色/透明度）；
                     // None 时沿用 Command::Text 的唯一文字色。
-                    let rgba = g
-                        .color
-                        .map_or(default_rgba, |c| [c.r, c.g, c.b, c.a]);
+                    let rgba = g.color.map_or(default_rgba, |c| [c.r, c.g, c.b, c.a]);
                     if (g.kind - kind::GLYPH).abs() < 0.01 {
                         if g.rotation != 0.0 || g.transform.is_some() {
                             // 旋转/COLR 变换字形：先按字形中心旋转，再施加 paint graph 仿射。
@@ -1800,10 +1798,9 @@ pub fn expand_range_translated_into(
                                 Point::new(cx + dx * c - dy * s, cy + dx * s + dy * c)
                             };
                             let transform = |p: Point| match g.transform {
-                                Some([a, b, cc, d, e, f]) => Point::new(
-                                    a * p.x + cc * p.y + e,
-                                    b * p.x + d * p.y + f,
-                                ),
+                                Some([a, b, cc, d, e, f]) => {
+                                    Point::new(a * p.x + cc * p.y + e, b * p.x + d * p.y + f)
+                                }
                                 None => p,
                             };
                             let corners = [

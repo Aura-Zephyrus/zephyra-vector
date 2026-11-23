@@ -9,6 +9,9 @@ use crate::core::{Color, Point};
 use crate::filter::BlendMode;
 use crate::text::color::{ColorLayer, GradientExtend, GradientKind, GradientPaint};
 
+/// 合成用层栅格：(形状, 宽, 高, 覆盖率, 原点, 逆变换)。
+type LayerRaster = (ColorLayer, u32, u32, Vec<u8>, Point, Option<[f32; 6]>);
+
 fn clamp01(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }
@@ -19,14 +22,25 @@ fn extend_t(t: f32, mode: GradientExtend) -> f32 {
         GradientExtend::Repeat => t - t.floor(),
         GradientExtend::Reflect => {
             let f = t - t.floor();
-            if f <= 0.5 { f * 2.0 } else { 2.0 - f * 2.0 }
+            if f <= 0.5 {
+                f * 2.0
+            } else {
+                2.0 - f * 2.0
+            }
         }
     }
 }
 
 fn gradient_at(g: &GradientPaint, x: f32, y: f32) -> Color {
     let t = match g.kind {
-        GradientKind::Linear { x0, y0, x1, y1, x2, y2 } => {
+        GradientKind::Linear {
+            x0,
+            y0,
+            x1,
+            y1,
+            x2,
+            y2,
+        } => {
             // OpenType：颜色线平行于 p1→p2；求 p 在 p0→p1 上的参数 t，
             // 满足 p = p0 + t·d + s·e（d = p1-p0, e = p2-p1）。
             // 用二维叉积解 t = cross(v,e)/cross(d,e)，正交时也退化为标准投影。
@@ -36,12 +50,23 @@ fn gradient_at(g: &GradientPaint, x: f32, y: f32) -> Color {
             let den = dx * ey - dy * ex;
             if den.abs() < 1e-6 {
                 let len2 = dx * dx + dy * dy;
-                if len2 < 1e-6 { 0.0 } else { (vx * dx + vy * dy) / len2 }
+                if len2 < 1e-6 {
+                    0.0
+                } else {
+                    (vx * dx + vy * dy) / len2
+                }
             } else {
                 (vx * ey - vy * ex) / den
             }
         }
-        GradientKind::Radial { x0, y0, r0, x1, y1, r1 } => {
+        GradientKind::Radial {
+            x0,
+            y0,
+            r0,
+            x1,
+            y1,
+            r1,
+        } => {
             // OpenType 双圆径向渐变：求 |p - c(t)| == r(t) 的最小 t∈[0,1]。
             let (dcx, dcy) = (x1 - x0, y1 - y0);
             let (px, py) = (x - x0, y - y0);
@@ -50,7 +75,11 @@ fn gradient_at(g: &GradientPaint, x: f32, y: f32) -> Color {
             let b = -2.0 * (px * dcx + py * dcy + r0 * dr);
             let c = px * px + py * py - r0 * r0;
             if a.abs() < 1e-6 {
-                if b.abs() < 1e-6 { 0.0 } else { -c / b }
+                if b.abs() < 1e-6 {
+                    0.0
+                } else {
+                    -c / b
+                }
             } else {
                 let disc = b * b - 4.0 * a * c;
                 if disc < 0.0 {
@@ -59,7 +88,11 @@ fn gradient_at(g: &GradientPaint, x: f32, y: f32) -> Color {
                     let sq = disc.sqrt();
                     let t0 = (-b - sq) / (2.0 * a);
                     let t1 = (-b + sq) / (2.0 * a);
-                    if (0.0..=1.0).contains(&t0) { t0 } else { t1 }
+                    if (0.0..=1.0).contains(&t0) {
+                        t0
+                    } else {
+                        t1
+                    }
                 }
             }
         }
@@ -67,7 +100,11 @@ fn gradient_at(g: &GradientPaint, x: f32, y: f32) -> Color {
             // OpenType 的扫掠角从 +x 轴顺时针计；atan2 是逆时针，取负号。
             let a = -(y - cy).atan2(x - cx);
             let span = end - start;
-            if span.abs() < 1e-6 { 0.0 } else { (a - start) / span }
+            if span.abs() < 1e-6 {
+                0.0
+            } else {
+                (a - start) / span
+            }
         }
     };
     let t = extend_t(t, g.extend);
@@ -81,13 +118,27 @@ fn gradient_at(g: &GradientPaint, x: f32, y: f32) -> Color {
     }
     let (o0, c0) = stops[i];
     let (o1, c1) = stops.get(i + 1).copied().unwrap_or((1.0, c0));
-    let f = if (o1 - o0).abs() < 1e-6 { 0.0 } else { (t - o0) / (o1 - o0) };
+    let f = if (o1 - o0).abs() < 1e-6 {
+        0.0
+    } else {
+        (t - o0) / (o1 - o0)
+    };
     let f = clamp01(f);
     // 色标是 sRGB 编码值；在线性光空间插值再编码回 sRGB。
-    let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let lin = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
     let enc = |v: f32| {
         let v = clamp01(v);
-        if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+        if v <= 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        }
     };
     Color::rgba(
         enc(lin(c0.r) + (lin(c1.r) - lin(c0.r)) * f),
@@ -122,7 +173,11 @@ fn set_sat(c: Color, s: f32) -> Color {
     } else if mx == c.g {
         (0.0, d, if mn == c.b { d } else { 0.0 })
     } else {
-        (if mn == c.r { d } else { 0.0 }, if mn == c.g { d } else { 0.0 }, d)
+        (
+            if mn == c.r { d } else { 0.0 },
+            if mn == c.g { d } else { 0.0 },
+            d,
+        )
     };
     let scale = s / d;
     Color::rgb(
@@ -137,23 +192,46 @@ fn separable(mode: BlendMode, cb: f32, cs: f32) -> f32 {
         BlendMode::Multiply => cb * cs,
         BlendMode::Screen => cb + cs - cb * cs,
         BlendMode::Overlay => {
-            if cb <= 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) }
+            if cb <= 0.5 {
+                2.0 * cb * cs
+            } else {
+                1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+            }
         }
         BlendMode::Darken => cb.min(cs),
         BlendMode::Lighten => cb.max(cs),
         BlendMode::ColorDodge => {
-            if cs >= 1.0 { 1.0 } else { (cb / (1.0 - cs)).min(1.0) }
+            if cs >= 1.0 {
+                1.0
+            } else {
+                (cb / (1.0 - cs)).min(1.0)
+            }
         }
         BlendMode::ColorBurn => {
-            if cs <= 0.0 { 0.0 } else { 1.0 - ((1.0 - cb) / cs).min(1.0) }
+            if cs <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - cb) / cs).min(1.0)
+            }
         }
         BlendMode::HardLight => {
-            if cs <= 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) }
+            if cs <= 0.5 {
+                2.0 * cb * cs
+            } else {
+                1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+            }
         }
         BlendMode::SoftLight => {
-            let d = if cb <= 0.25 { ((16.0 * cb - 12.0) * cb + 4.0) * cb } else { cb.sqrt() };
-            if cs <= 0.5 { cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb) }
-            else { cb + (2.0 * cs - 1.0) * (d - cb) }
+            let d = if cb <= 0.25 {
+                ((16.0 * cb - 12.0) * cb + 4.0) * cb
+            } else {
+                cb.sqrt()
+            };
+            if cs <= 0.5 {
+                cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+            } else {
+                cb + (2.0 * cs - 1.0) * (d - cb)
+            }
         }
         BlendMode::Difference => (cb - cs).abs(),
         BlendMode::Exclusion => cb + cs - 2.0 * cb * cs,
@@ -168,10 +246,14 @@ fn blend_pixel(mode: BlendMode, src: Color, dst: Color) -> Color {
     let (as_, ab) = (clamp01(src.a), clamp01(dst.a));
     let (rs, gs, bs) = if as_ > 0.0 {
         (src.r / as_, src.g / as_, src.b / as_)
-    } else { (0.0, 0.0, 0.0) };
+    } else {
+        (0.0, 0.0, 0.0)
+    };
     let (rb, gb, bb) = if ab > 0.0 {
         (dst.r / ab, dst.g / ab, dst.b / ab)
-    } else { (0.0, 0.0, 0.0) };
+    } else {
+        (0.0, 0.0, 0.0)
+    };
     let cs = Color::rgb(clamp01(rs), clamp01(gs), clamp01(bs));
     let cb = Color::rgb(clamp01(rb), clamp01(gb), clamp01(bb));
 
@@ -221,17 +303,31 @@ fn blend_pixel(mode: BlendMode, src: Color, dst: Color) -> Color {
     let sg = as_ * (1.0 - ab) * cs.g + ab * (1.0 - as_) * cb.g + as_ * ab * cg;
     let sb = as_ * (1.0 - ab) * cs.b + ab * (1.0 - as_) * cb.b + as_ * ab * cb_;
     // Porter-Duff 专用模式直接用源/目标预乘色。
-    let out = match mode {
+    match mode {
         BlendMode::Clear | BlendMode::Dst => dst,
         BlendMode::Src => Color::rgba(src.r * factor_s, src.g * factor_s, src.b * factor_s, ao),
         BlendMode::SrcIn | BlendMode::SrcOut => Color::rgba(src.r, src.g, src.b, ao),
         BlendMode::DstIn | BlendMode::DstOut => Color::rgba(dst.r, dst.g, dst.b, ao),
-        BlendMode::SrcATop => Color::rgba(src.r + dst.r * factor_b, src.g + dst.g * factor_b, src.b + dst.b * factor_b, ao),
-        BlendMode::DstATop => Color::rgba(dst.r + src.r * factor_b, dst.g + src.g * factor_b, dst.b + src.b * factor_b, ao),
-        BlendMode::Plus => Color::rgba((src.r + dst.r).min(1.0), (src.g + dst.g).min(1.0), (src.b + dst.b).min(1.0), ao),
+        BlendMode::SrcATop => Color::rgba(
+            src.r + dst.r * factor_b,
+            src.g + dst.g * factor_b,
+            src.b + dst.b * factor_b,
+            ao,
+        ),
+        BlendMode::DstATop => Color::rgba(
+            dst.r + src.r * factor_b,
+            dst.g + src.g * factor_b,
+            dst.b + src.b * factor_b,
+            ao,
+        ),
+        BlendMode::Plus => Color::rgba(
+            (src.r + dst.r).min(1.0),
+            (src.g + dst.g).min(1.0),
+            (src.b + dst.b).min(1.0),
+            ao,
+        ),
         _ => Color::rgba(sr, sg, sb, ao),
-    };
-    out
+    }
 }
 
 fn invert(m: [f32; 6]) -> Option<[f32; 6]> {
@@ -269,9 +365,11 @@ pub fn compose_color_layers(
     }
     let scale = px as f32 / upem.max(1.0);
     let mut premul = vec![Color::rgba(0.0, 0.0, 0.0, 0.0); (w * h) as usize];
-    let mut rasters: Vec<(ColorLayer, u32, u32, Vec<u8>, Point, Option<[f32; 6]>)> = Vec::new();
+    let mut rasters: Vec<LayerRaster> = Vec::new();
     for layer in layers {
-        let Some((lw, lh, cov, loff)) = coverage_of(layer.glyph_id, px) else { continue };
+        let Some((lw, lh, cov, loff)) = coverage_of(layer.glyph_id, px) else {
+            continue;
+        };
         let inv = layer.transform.and_then(invert);
         rasters.push((layer.clone(), lw, lh, cov, loff, inv));
     }
@@ -327,7 +425,9 @@ pub fn compose_color_layers(
         let a = clamp01(c.a);
         let (r, g, b) = if a > 1e-5 {
             (clamp01(c.r / a), clamp01(c.g / a), clamp01(c.b / a))
-        } else { (0.0, 0.0, 0.0) };
+        } else {
+            (0.0, 0.0, 0.0)
+        };
         rgba[i * 4] = (r * 255.0).round() as u8;
         rgba[i * 4 + 1] = (g * 255.0).round() as u8;
         rgba[i * 4 + 2] = (b * 255.0).round() as u8;
@@ -355,7 +455,14 @@ mod tests {
     #[test]
     fn linear_gradient_honors_p2_direction() {
         // p0=(0,0) p1=(1,0) p2=(1,1) ⇒ 颜色线竖直；任意 y 不改变 t。
-        let g = grad(GradientKind::Linear { x0: 0.0, y0: 0.0, x1: 1.0, y1: 0.0, x2: 1.0, y2: 1.0 });
+        let g = grad(GradientKind::Linear {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 0.0,
+            x2: 1.0,
+            y2: 1.0,
+        });
         let a = gradient_at(&g, 0.5, 0.0);
         let b = gradient_at(&g, 0.5, 0.75);
         // 线性光插值：线性 0.5 编码回 sRGB ≈ 0.735。
@@ -367,7 +474,12 @@ mod tests {
     fn radial_gradient_two_circle() {
         // 同心圆 r0=0 r1=1：距中心 0.25 的点 t≈0.25。
         let g = grad(GradientKind::Radial {
-            x0: 0.0, y0: 0.0, r0: 0.0, x1: 0.0, y1: 0.0, r1: 1.0,
+            x0: 0.0,
+            y0: 0.0,
+            r0: 0.0,
+            x1: 0.0,
+            y1: 0.0,
+            r1: 1.0,
         });
         let c = gradient_at(&g, 0.25, 0.0);
         // 线性 0.25 编码回 sRGB ≈ 0.537。
@@ -381,6 +493,11 @@ mod tests {
         let over = blend_pixel(BlendMode::SrcOver, src, dst);
         assert!((over.a - 0.75).abs() < 0.01, "{}", over.a);
         let mul = blend_pixel(BlendMode::Multiply, src, dst);
-        assert!(mul.r < over.r, "Multiply 应比 SrcOver 暗: {} vs {}", mul.r, over.r);
+        assert!(
+            mul.r < over.r,
+            "Multiply 应比 SrcOver 暗: {} vs {}",
+            mul.r,
+            over.r
+        );
     }
 }

@@ -22,7 +22,7 @@ float3 nv12_to_rgb(float4 texel) {
 // 覆盖率对比度预扭曲，照 Skia `SkMaskGamma::apply_contrast`：
 // `a' = a + (1-a) * contrast * a`（默认 contrast = 0.5，SK_GAMMA_CONTRAST）。
 // 线性 alpha 混合会把细笔画冲淡；预扭曲让中间覆盖率略暗，小字更实、边缘更干净。
-static const float TEXT_CONTRAST = 0.5f;
+static const float TEXT_CONTRAST = 1.0f;
 float apply_text_contrast(float a) {
     return a + (1.0f - a) * TEXT_CONTRAST * a;
 }
@@ -240,7 +240,7 @@ float4 ShadeSource(VSOut i) {
         // 偏宽（糊）或偏窄（锯齿）；fwidth 自适应，且放大时更锐利、
         // 缩小时自动加宽以避免闪烁。导数在分支外求，保证 uniform 控制流。
         float s_msdf = max(min(texel.r, texel.g), min(max(texel.r, texel.g), texel.b));
-        float aa = clamp(0.4 * fwidth(s_msdf), 1e-5, 0.5);
+        float aa = clamp(0.25 * fwidth(s_msdf), 1e-5, 0.5);
         // CPU 参考光栅与无导数环境用 `w` 兜底。
         aa = max(aa, w * 0.15);
 

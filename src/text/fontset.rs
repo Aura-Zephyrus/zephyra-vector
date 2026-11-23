@@ -198,9 +198,9 @@ impl FontSet {
         let scale = px_size / upem;
         let embolden = self.embolden_for(fidx, style);
         let slot = &mut self.fonts[fidx];
-        let mut shaped = slot
-            .source
-            .shape_run(&text[start..end], rtl, px_size, scale, &style.font_features);
+        let mut shaped =
+            slot.source
+                .shape_run(&text[start..end], rtl, px_size, scale, &style.font_features);
         for g in &mut shaped.glyphs {
             // `shape_run` 的 cluster 是段内字节偏移；回退链的分析基于整段文本。
             g.cluster.start += start;
@@ -383,13 +383,21 @@ pub fn from_system_font_set() -> (TextStack<FontSet>, String) {
             paths.push(p);
         }
     }
-    paths.extend(super::ab_glyph_source::FONT_CANDIDATES.iter().map(|s| s.to_string()));
+    paths.extend(
+        super::ab_glyph_source::FONT_CANDIDATES
+            .iter()
+            .map(|s| s.to_string()),
+    );
     paths.extend(EMOJI_CANDIDATES.iter().map(|s| s.to_string()));
     let mut tried = 0usize;
     for (i, path) in paths.iter().enumerate() {
         tried += 1;
         if let Ok(bytes) = std::fs::read(path) {
-            if !bytes.is_empty() && set.add_with_family(i as u32, &bytes, &family_from_path(path)).is_err() {
+            if !bytes.is_empty()
+                && set
+                    .add_with_family(i as u32, &bytes, &family_from_path(path))
+                    .is_err()
+            {
                 tried -= 1;
             }
         }

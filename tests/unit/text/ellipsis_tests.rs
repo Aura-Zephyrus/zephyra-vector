@@ -1,7 +1,7 @@
 //! A5：max_lines + 省略号（SkParagraph 行为）的回归测试。
 
 use crate::text::stack::FixedWidth;
-use crate::text::{TextEngine, TextStyle, TextStack};
+use crate::text::{TextEngine, TextStack, TextStyle};
 
 #[test]
 fn max_lines_truncates_and_appends_ellipsis_within_width() {
@@ -46,5 +46,8 @@ fn no_max_lines_leaves_text_untouched() {
     let mut stack = TextStack::new(FixedWidth { advance: 10.0 });
     let shaped = stack.shape("ABCDEFGHIJ", &TextStyle::default(), Some(30.0));
     assert_eq!(shaped.lines.len(), 4);
-    assert!(!shaped.lines.iter().any(|l| l.glyphs.iter().any(|g| g.glyph_id == '…' as u32)));
+    assert!(!shaped
+        .lines
+        .iter()
+        .any(|l| l.glyphs.iter().any(|g| g.glyph_id == '…' as u32)));
 }

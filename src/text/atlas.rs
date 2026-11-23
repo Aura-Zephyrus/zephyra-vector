@@ -76,7 +76,13 @@ use std::collections::HashMap;
 use crate::core::{Point, Rect, Size};
 
 /// 图集边长（像素）。取 2 的幂：GPU 上的寻址与采样更快，且便于分块压缩。
-pub const ATLAS_SIZE: u32 = 1024;
+///
+/// 2048² × RGBA8 = 16 MiB。升到 2048 是为了配合 [`super::SDF_TIERS`] 提高的
+/// 栅格化基准档：小字号也要用 ≥128 的距离场，单个 CJK 字形含留白约 144px，
+/// 1K² 只装得下 ~49 个 —— 一个普通设置窗口就足以把图集挤到逐帧淘汰（每淘汰
+/// 一次整张纹理重传，且幸存者 uv 全变）。2K² 把稳态容量提到 ~196 个，常见
+/// 界面一次装满后不再抖动。显存增加 12 MiB，对现代 GPU 可忽略。
+pub const ATLAS_SIZE: u32 = 2048;
 
 /// 每个字形四周留出的像素数。SDF 需要它来存轮廓外侧的距离值。
 ///
@@ -341,14 +347,28 @@ impl Shelf {
 
     /// 放一个 `w × h`，返回左上角。放不下返回 `None`，且**不改动状态**。
     ///
-    /// 换行前先探测下一行够不够高：若先换行再发现新行也放不下，游标已经下移过了
-    /// —— 那些行就永久空了出来，而后续字形仍会继续尝试、继续失败。
+    /// # 换行判据必须同时看横向和纵向
+    ///
+    /// 早期实现只在「横向放不下」时才换行，于是**同一行里后来出现的高字形**会被
+    /// 直接放在当前行：横向明明放得下，纵向却已经越过画布底边。shelf 的 `y` 是
+    /// 行首、`row_h` 是行内最高者；一个矮字形开了行之后，紧跟的高字形若仍按当前
+    /// 行定位，`y + h` 就会 > 边长。图集照此写像素（越界的被 `write_sdf` 静默裁剪），
+    /// 但 `AtlasGlyph::uv` 却按完整高度算出，于是 uv 越过 1.0 —— 渲染端拿到的是
+    /// 「像素与 uv 不同版」：断言崩溃（debug）或几个字互相错位/串字（release）。
+    ///
+    /// 这正是 glyph 319 在 1024² 图集上得到 `y=970, h=80 → 1050` 的原因。
+    ///
+    /// 修法：只要当前行的**横向或纵向**任一放不下，就换到下一行；换行后仍要先
+    /// 确认新行真能装下才提交游标。这样 `place` 成功返回的矩形必然完全落在画布内。
     fn place(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
         if w > self.side || h > self.side {
             return None;
         }
         let mut next = *self;
-        if next.x + w > next.side {
+        // 当前行必须两个方向都放得下；任一方向不够就换到下一行。
+        let fits_current_row =
+            next.x.wrapping_add(w) <= next.side && next.y.wrapping_add(h) <= next.side;
+        if !fits_current_row {
             let ny = next.y + next.row_h;
             if ny + h > next.side {
                 return None;

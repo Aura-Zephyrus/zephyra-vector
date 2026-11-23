@@ -1,7 +1,7 @@
 //! C3：可变字体轴（fvar/gvar）的回归测试。
 
 use crate::text::stack::FixedWidth;
-use crate::text::{AbGlyphSource, GlyphSource, TextEngine, TextStyle, TextStack};
+use crate::text::{AbGlyphSource, GlyphSource, TextEngine, TextStack, TextStyle};
 
 const VAR_FONT: &str = r"C:\Windows\Fonts\SegUIVar.ttf";
 
@@ -16,7 +16,10 @@ fn variable_axis_changes_advance_and_outline() {
         Err(_) => return,
     };
     let axes = src.variation_axes();
-    assert!(axes.iter().any(|a| &a.tag == b"wght"), "SegUIVar 应有 wght 轴: {axes:?}");
+    assert!(
+        axes.iter().any(|a| &a.tag == b"wght"),
+        "SegUIVar 应有 wght 轴: {axes:?}"
+    );
 
     let style = TextStyle::default();
     let mut stack = TextStack::new(match AbGlyphSource::from_bytes(0, &bytes) {
@@ -43,8 +46,14 @@ fn variable_axis_changes_advance_and_outline() {
     src.set_variations(&bold.variations);
     let r_bold = src.rasterize(gid, 64).expect("H 应有位图");
     let outline = |r: &crate::text::AtlasRaster| {
-        crate::text::msdf::outline_segments(&bytes, gid as u16, 64.0 / 1000.0,
-            (r.offset.x, r.offset.y), &bold.variations).len()
+        crate::text::msdf::outline_segments(
+            &bytes,
+            gid as u16,
+            64.0 / 1000.0,
+            (r.offset.x, r.offset.y),
+            &bold.variations,
+        )
+        .len()
     };
     let _ = (outline(&r_normal), outline(&r_bold));
     assert!(
