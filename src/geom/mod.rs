@@ -250,7 +250,7 @@ fn same_point(a: Point, b: Point) -> bool {
     (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps
 }
 
-/// [`same_point`] 的公开别名（供 [`fn@flatten`] 去重时复用同一套判据）。
+/// `same_point` 的公开别名（供 [`fn@flatten`] 去重时复用同一套判据）。
 ///
 /// # 为什么要暴露
 ///

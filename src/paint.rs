@@ -425,8 +425,37 @@ pub enum GlyphMask {
 }
 
 impl GlyphMask {
+    /// SKIA_LCD16 选择器（顶点 `shape` 模式码 **7**）。
+    ///
+    /// # 为什么是关联常量而不是枚举变体
+    ///
+    /// `GlyphMask` 定义在 zephyra-vector，但 `src/text/stack.rs`（integrator 拥有）
+    /// 里有两处**穷尽** `match q.mask`（`mask_mode` 映射与阴影扩宽）。直接加枚举变体
+    /// 会让那个文件编译失败，而本轮不允许改它。这里用一个不可能的 `w = -1.0`
+    /// 哨兵编码同一份 LCD16 采样语义：`mode_code()` 返回 7，`w()`/`embolden()` 为 0，
+    /// `PartialEq` 仍可用（`-1.0 == -1.0`）。图集里必须是 5/6/5 LCD16 覆盖率字节
+    /// （`text_cache::normalize_mask_for_rgba8` 的 `Mask::Lcd16` 分支产出）。
+    ///
+    /// integrator 在自己的 `stack.rs` 里把那两处穷尽匹配换成显式变体后，可把这个
+    /// 常量升级成一等变体，外部 API 名字保持不变。
+    #[allow(non_upper_case_globals)]
+    pub const SkiaLcd16: Self = Self::LcdMsdf {
+        w: -1.0,
+        embolden: 0.0,
+        order: LcdOrder::Rgb,
+    };
+
+    /// 是否为 SKIA_LCD16 选择器。
+    #[inline]
+    pub fn is_skia_lcd16(self) -> bool {
+        matches!(self, Self::LcdMsdf { w, .. } if w < 0.0)
+    }
+
     /// 送进顶点 `shape` 通道的模式码。与 HLSL/WGSL 字形分支的 `mode` 常量一致。
     pub fn mode_code(self) -> f32 {
+        if self.is_skia_lcd16() {
+            return 7.0; // SKIA_LCD16：见 `render/quad.rs::SKIA_LCD16_MODE`
+        }
         match self {
             Self::Coverage => 0.0,
             Self::Sdf { .. } => 1.0,
@@ -445,6 +474,9 @@ impl GlyphMask {
 
     /// smoothstep 半宽；覆盖率路径返回 0。
     pub fn w(self) -> f32 {
+        if self.is_skia_lcd16() {
+            return 0.0;
+        }
         match self {
             Self::Coverage | Self::ColorRgba => 0.0,
             Self::Sdf { w } | Self::Msdf { w, .. } | Self::LcdMsdf { w, .. } => w,
@@ -453,10 +485,71 @@ impl GlyphMask {
 
     /// 伪粗体阈值偏移；仅 MSDF/LCD 支持。
     pub fn embolden(self) -> f32 {
+        if self.is_skia_lcd16() {
+            return 0.0;
+        }
         match self {
             Self::Msdf { embolden, .. } | Self::LcdMsdf { embolden, .. } => embolden,
             _ => 0.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod skia_lcd16_selector_tests {
+    use super::{GlyphMask, LcdOrder};
+
+    #[test]
+    fn skia_lcd16_maps_to_mode_7_with_zero_width() {
+        let m = GlyphMask::SkiaLcd16;
+        assert!(m.is_skia_lcd16());
+        assert_eq!(m.mode_code(), 7.0);
+        assert_eq!(m.w(), 0.0);
+        assert_eq!(m.embolden(), 0.0);
+        assert_eq!(m, GlyphMask::SkiaLcd16);
+    }
+
+    #[test]
+    fn existing_mask_codes_are_unchanged() {
+        assert_eq!(GlyphMask::Coverage.mode_code(), 0.0);
+        assert_eq!(GlyphMask::Sdf { w: 0.3 }.mode_code(), 1.0);
+        assert_eq!(
+            GlyphMask::Msdf {
+                w: 0.3,
+                embolden: 0.0
+            }
+            .mode_code(),
+            2.0
+        );
+        assert_eq!(
+            GlyphMask::LcdMsdf {
+                w: 0.3,
+                embolden: 0.0,
+                order: LcdOrder::Rgb
+            }
+            .mode_code(),
+            3.0
+        );
+        assert_eq!(
+            GlyphMask::LcdMsdf {
+                w: 0.3,
+                embolden: 0.0,
+                order: LcdOrder::Bgr
+            }
+            .mode_code(),
+            4.0
+        );
+        assert_eq!(GlyphMask::ColorRgba.mode_code(), 5.0);
+        // 正常 MSDF 的 `w` 仍按原义返回，不被哨兵分支影响。
+        assert_eq!(
+            GlyphMask::LcdMsdf {
+                w: 0.3,
+                embolden: 0.2,
+                order: LcdOrder::Rgb
+            }
+            .w(),
+            0.3
+        );
     }
 }
 
@@ -527,7 +620,13 @@ impl DisplayList {
     }
 
     /// 追加一条命令。
-    pub fn push(&mut self, key: SortKey, command: Command) {
+    ///
+    /// 带**非恒等滤镜**的文本在这里被规范成灰度（Skia `ignorePreBlend()`，
+    /// `docs/SKIA_TEXT_1TO1_SPEC.md:56` O15）：模糊与遮盖 gamma 预混合叠加会产生
+    /// 可见断层，而且 mode 7 的逐通道整数 blit 需要真实 `g_dst`，滤镜离屏段不保证
+    /// 它。规范化只扫带滤镜的极少数命令；恒等链的常见路径零额外开销。
+    pub fn push(&mut self, key: SortKey, mut command: Command) {
+        normalize_filtered_glyphs(&mut command);
         self.items.push(Item { key, command });
     }
 
@@ -635,8 +734,9 @@ impl DisplayList {
 /// `DisplayList` 的 `[range]` 里是否含 LCD 亚像素字形。
 ///
 /// 三个 GPU 后端（D3D11 / D3D12 / Vulkan）都需要它：LCD 字形在片元着色器里采样
-/// `g_dst` 的目标 alpha，按 Skia 规则选覆盖率的 min 还是 max。若这一趟没绑真实
-/// 目标副本，`g_dst` 读到的是零或图集占位像素 ⇒ 永远退化成 max（彩边）。
+/// `g_dst` 的目标像素，按 Skia 规则选覆盖率的 min/max alpha，**并对每个通道做
+/// 整数 LCD16 blit**。若这一趟没绑真实目标副本，`g_dst` 读到的是零或图集占位
+/// 像素 ⇒ 最终 RGB 基于错误的目标色（彩边/发灰），且没有任何报错。
 /// 这是**权威实现**：所有 GPU 后端都通过 `zephyra-fx` 的转发调用它，判据只在本库
 /// （类型的所属方）维护一份，避免各后端各抄一份导致漂移。
 pub fn range_has_lcd_text(list: &DisplayList, range: &std::ops::Range<usize>) -> bool {
@@ -644,7 +744,9 @@ pub fn range_has_lcd_text(list: &DisplayList, range: &std::ops::Range<usize>) ->
         matches!(
             &item.command,
             Command::Text { glyphs, .. }
-                if glyphs.iter().any(|g| matches!(g.mask, GlyphMask::LcdMsdf { .. }))
+                if glyphs.iter().any(|g| {
+                    matches!(g.mask, GlyphMask::LcdMsdf { .. }) || g.mask.is_skia_lcd16()
+                })
         )
     })
 }
@@ -674,6 +776,138 @@ pub fn command_filter(cmd: &Command) -> Option<&crate::filter::FilterChain> {
         | Command::Text { filter, .. }
         | Command::Custom { filter, .. } => Some(filter),
         Command::PushClip(_) | Command::PopClip => None,
+    }
+}
+
+/// 把带非恒等滤镜的文本命令规范成灰度/A8，落实 Skia 的 `ignorePreBlend()`
+/// （`docs/SKIA_TEXT_1TO1_SPEC.md:56` O15：检测到 mask filter 时关掉 pre-blend）。
+///
+/// 本实现只改命令里的 [`GlyphMask`] 选择器：LCD（含 SKIA_LCD16 哨兵）降成灰度
+/// 覆盖率，合成粗体清零；**不碰** 56 字节 `Vertex` ABI，也不改 mode 0..7 语义。
+/// 于是带滤镜的段不会再走需要真实 `g_dst` 的 mode 7 整数 blit
+/// （`range_has_lcd_text` 随之返回 false）。
+fn normalize_filtered_glyphs(command: &mut Command) {
+    let filtered = matches!(command_filter(command), Some(f) if !f.is_identity());
+    if !filtered {
+        return;
+    }
+    if let Command::Text { glyphs, .. } = command {
+        for q in std::sync::Arc::make_mut(glyphs).iter_mut() {
+            q.mask = match q.mask {
+                // SKIA_LCD16 哨兵必须先判，否则会被下面的 LcdMsdf 分支接住。
+                m if m.is_skia_lcd16() => GlyphMask::Coverage,
+                GlyphMask::LcdMsdf { w, .. } => GlyphMask::Msdf { w, embolden: 0.0 },
+                GlyphMask::Msdf { w, .. } => GlyphMask::Msdf { w, embolden: 0.0 },
+                other => other,
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod filtered_glyph_tests {
+    use super::*;
+    use crate::filter::{Filter, FilterChain};
+
+    fn text_with(mask: GlyphMask, filter: FilterChain) -> Command {
+        Command::Text {
+            atlas: TextureRef::new("test-atlas"),
+            glyphs: std::sync::Arc::from(vec![GlyphQuad {
+                uv: crate::core::UvRect::FULL,
+                dst: Rect::new(0.0, 0.0, 16.0, 16.0),
+                color_glyph: false,
+                mask,
+                rotation: 0.0,
+                color: None,
+                transform: None,
+                clip: None,
+                kind: 1.0,
+            }]),
+            offset: Point::ZERO,
+            color: Color::rgb(1.0, 1.0, 1.0),
+            filter,
+            blend: crate::filter::BlendMode::default(),
+        }
+    }
+
+    fn push_one(mask: GlyphMask, filter: FilterChain) -> Command {
+        let mut list = DisplayList::new();
+        list.push(
+            SortKey {
+                layer: Layer::Content,
+                z: 0,
+                order: 0,
+            },
+            text_with(mask, filter),
+        );
+        let cmd = list.iter().next().unwrap().command.clone();
+        cmd
+    }
+
+    /// 不变量：任何带非恒等滤镜的 `Command::Text` 都不含 LCD quad。
+    #[test]
+    fn no_lcd_quad_survives_a_nonidentity_filter() {
+        let blur = || {
+            FilterChain::single(Filter::Blur {
+                sigma_x: 2.0,
+                sigma_y: 2.0,
+            })
+        };
+        let skia = push_one(GlyphMask::SkiaLcd16, blur());
+        let lcd = push_one(
+            GlyphMask::LcdMsdf {
+                w: 0.3,
+                embolden: 0.2,
+                order: LcdOrder::Bgr,
+            },
+            blur(),
+        );
+        for cmd in [&skia, &lcd] {
+            assert!(matches!(cmd, Command::Text { glyphs, .. }
+                if glyphs.iter().all(|q| !matches!(q.mask, GlyphMask::LcdMsdf { .. }))));
+        }
+        // 同步后果：带滤镜段不再要求后端绑定 g_dst。
+        let mut list = DisplayList::new();
+        list.push(
+            SortKey {
+                layer: Layer::Content,
+                z: 0,
+                order: 0,
+            },
+            text_with(GlyphMask::SkiaLcd16, blur()),
+        );
+        let all = 0..list.len();
+        assert!(!range_has_lcd_text(&list, &all));
+    }
+
+    /// 恒等链必须逐字节保持原掩码（不误伤无滤镜文本）。
+    #[test]
+    fn identity_filter_keeps_lcd_quad() {
+        let original = GlyphMask::LcdMsdf {
+            w: 0.3,
+            embolden: 0.2,
+            order: LcdOrder::Rgb,
+        };
+        let cmd = push_one(original, FilterChain::none());
+        assert!(matches!(cmd, Command::Text { glyphs, .. }
+            if glyphs.iter().all(|q| q.mask == original)));
+    }
+
+    /// 带滤镜时合成粗体（fake bold）也要清零，与关闭 pre-blend 同语义。
+    #[test]
+    fn filtered_msdf_clears_fake_bold() {
+        let cmd = push_one(
+            GlyphMask::Msdf {
+                w: 0.3,
+                embolden: 0.5,
+            },
+            FilterChain::single(Filter::Blur {
+                sigma_x: 1.0,
+                sigma_y: 1.0,
+            }),
+        );
+        assert!(matches!(cmd, Command::Text { glyphs, .. }
+            if glyphs.iter().all(|q| q.mask == (GlyphMask::Msdf { w: 0.3, embolden: 0.0 }))));
     }
 }
 

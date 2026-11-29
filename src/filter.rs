@@ -790,6 +790,24 @@ impl BlendMode {
         })
     }
 
+    /// 是否允许把覆盖率预乘进源色。
+    ///
+    /// 逐字对齐 Skia `SkBlendMode_ShouldPreScaleCoverage`（`SkBlendMode.cpp:22-51`）：
+    /// 含源 alpha 项的模式**不能**用 RGB 覆盖率预乘（会破坏源 alpha 的原始值），
+    /// `Plus` 则必须预乘；`rgb_coverage=false`（灰度覆盖率）时 `DstOut`/`SrcATop`/
+    /// `SrcOver`/`Xor` 可以预乘。
+    ///
+    /// 本库把它作为纯查询暴露给宿主：HLSL/WGSL 的 LCD 三通道覆盖率走的就是
+    /// "RGB coverage" 那条路（`rgb_coverage = true`）。
+    pub fn should_pre_scale_coverage(self, rgb_coverage: bool) -> bool {
+        use BlendMode::*;
+        match self {
+            Dst | DstOver | Plus => true,
+            DstOut | SrcATop | SrcOver | Xor => !rgb_coverage,
+            _ => false,
+        }
+    }
+
     /// 该模式是否需要覆盖已写入的目标像素。
     ///
     /// `Src` / `SrcOver` 之外的所有模式都要读 `dst`，所以**必须**在绘制前

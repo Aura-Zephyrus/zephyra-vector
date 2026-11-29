@@ -121,10 +121,19 @@ pub fn from_coverage(coverage: &[u8], width: u32, height: u32, margin: u32) -> V
     let (mw, mh) = (wi + 2 * m, hi + 2 * m);
     let mut inside = vec![INF; mw * mh]; // inside 像素为 0 → EDT 给出到最近 inside 的距离
     let mut outside = vec![INF; mw * mh]; // outside 像素为 0 → EDT 给出到最近 outside 的距离
+                                          // AA 边缘纹素的亚像素零 crossing（Skia `found_edge`, SkDistanceFieldGen.cpp:50-83）：
+                                          // 覆盖率非 0 也非 255 的纹素本身就是边，其真实零 crossing 落在
+                                          // `(coverage/255 - 0.5)` 个纹素处 —— 二进制阈值把它固定成 0，会把边缘
+                                          // 整体推到像素中心，小字号下正是 1px 硬芯与灰晕的来源。
+    let mut aa_edge: Vec<Option<f32>> = vec![None; mw * mh];
     for y in 0..hi {
         for x in 0..wi {
             let idx = (y + m) * mw + (x + m);
-            if coverage.get(y * wi + x).copied().unwrap_or(0) >= 128 {
+            let cov = coverage.get(y * wi + x).copied().unwrap_or(0);
+            if cov > 0 && cov < 255 {
+                aa_edge[idx] = Some(cov as f32 / 255.0 - 0.5);
+            }
+            if cov >= 128 {
                 inside[idx] = 0.0;
             } else {
                 outside[idx] = 0.0;
@@ -135,7 +144,9 @@ pub fn from_coverage(coverage: &[u8], width: u32, height: u32, margin: u32) -> V
     let d_outside = edt_2d(&outside, mw, mh);
     let mut sdf = vec![0u8; mw * mh];
     for i in 0..mw * mh {
-        let dist = if inside[i] == 0.0 {
+        let dist = if let Some(d) = aa_edge[i] {
+            d
+        } else if inside[i] == 0.0 {
             d_outside[i].sqrt()
         } else {
             -d_inside[i].sqrt()
@@ -181,6 +192,19 @@ mod tests {
         let (mw, mh) = (24, 24);
         assert_eq!(sdf.len(), mw * mh);
         assert_eq!(sdf[(8 + 4) * mw + 8 + 4], 255, "中心应为实心最内侧");
+    }
+
+    #[test]
+    fn aa_coverage_places_zero_crossing_off_pixel_center() {
+        // 单个 75% 覆盖纹素：真实边界在纹素中心外侧 0.25 处，而不是 EDT 给出的 +1。
+        let sdf = from_coverage(&[192u8], 1, 1, 1);
+        let mw = 3;
+        let center = sdf[mw + 1];
+        assert!(
+            (decode(center) - 0.25).abs() <= 0.05,
+            "AA edge must use the coverage crossing: {}",
+            decode(center)
+        );
     }
 
     #[test]

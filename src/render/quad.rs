@@ -45,6 +45,56 @@
 use crate::core::{Color, Point, Rect, Size, UvRect};
 use crate::paint::{Command, DisplayList, GlyphMask};
 use std::rc::Rc;
+use std::sync::OnceLock;
+
+/// `ZEPHYRA_SKIA_TEXT=1` 时 Skia 字形遮罩使用的片元模式码。
+///
+/// 模式 0..5 已被覆盖率/SDF/MSDF/LCD(3/4)/彩色位图占用，所以新的
+/// SKIA_A8 / SKIA_LCD16 取 6 / 7（与 HLSL/WGSL 字形分支的 `mode < 6.5`、
+/// `mode >= 6.5` 对应）。HLSL/WGSL 在这两条分支里只做一次 Skia
+/// correcting LUT，不再把 mode 0 的 contrast/gamma 施加到已经过 scaler
+/// 的最终覆盖率上。
+pub const SKIA_A8_MODE: f32 = 6.0;
+pub const SKIA_LCD16_MODE: f32 = 7.0;
+
+static SKIA_TEXT_MODE: OnceLock<bool> = OnceLock::new();
+
+/// 诊断用覆盖：把 Skia 路径的 `Coverage` 字形强制送到模式 7。
+/// 默认关闭；打开时**要求**图集里是 5/6/5 LCD16 覆盖率字节，拿 A8 图集喂它
+/// 会得到整块实心字形（RGB 恒为白）——这正是用它做 A/B 时验证"CPU 遮罩
+/// 必须同步改"的判据，不是生产开关。
+static FORCE_SKIA_LCD16: OnceLock<bool> = OnceLock::new();
+
+fn force_skia_lcd16() -> bool {
+    *FORCE_SKIA_LCD16.get_or_init(|| {
+        matches!(
+            std::env::var("ZEPHYRA_SKIA_MODE7").ok().as_deref(),
+            Some("1" | "true" | "TRUE" | "True" | "on" | "ON" | "On")
+        )
+    })
+}
+
+/// 顶点 `shape` 通道里的字形模式码。
+///
+/// - `GlyphMask::SkiaLcd16` 选择器 → 模式 7（逐通道 LCD16，图集 RGB 必须是
+///   5/6/5 子像素覆盖率）；
+/// - Skia 路径的 `GlyphMask::Coverage` 图集是 CPU scaler 的最终 A8 覆盖率
+///   （相位 + 栅格化已完成），改走模式 6；诊断开关 `ZEPHYRA_SKIA_MODE7=1`
+///   时改走模式 7；
+/// - 其余模式与开关关闭时逐字节保持原样。
+fn glyph_shape_mode(mask: GlyphMask) -> f32 {
+    if mask.is_skia_lcd16() {
+        return SKIA_LCD16_MODE;
+    }
+    if mask == GlyphMask::Coverage && *SKIA_TEXT_MODE.get_or_init(crate::text::skia_text_enabled) {
+        return if force_skia_lcd16() {
+            SKIA_LCD16_MODE
+        } else {
+            SKIA_A8_MODE
+        };
+    }
+    mask.mode_code()
+}
 
 /// 每顶点 56 字节：位置(2) + 局部(2) + uv(2) + 颜色(4) + 圆角描边(2) + 半宽半高(2) + 类型(1) + 角形状(1) 个 f32。
 ///
@@ -243,6 +293,57 @@ pub mod kind_thresholds {
 /// 要先加上自己的顶点基址，见 [`expand_indices`]。
 pub const INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
 
+/// 索引缓冲用 `u16`，而一个四边形占 4 个顶点 ⇒ 顶点基址 `q * 4` 必须 ≤ `u16::MAX`。
+///
+/// 上限取 `u16::MAX / 4 = 16383`：最后一个四边形的基址是 65532，
+/// 索引的最大值是 `65532 + 3 = 65535`，恰好不回绕。第 16384 个四边形基址
+/// 会是 65536 ⇒ 静默变成 0，画面表现为「随机乱码几何」，没有任何 API 报错。
+pub const MAX_QUADS: usize = (u16::MAX as usize) / 4;
+
+/// 单个路径段能容纳的最大三角形数（顶点基址从 `quads * 4` 起）。
+///
+/// 每个三角形写 `b, b+1, b+2`，所以要求 `b + 2 <= u16::MAX`，即
+/// `quads*4 + (t-1)*3 + 2 <= 65535`。`quads = 0` 时是 21845 个三角形，
+/// `quads = MAX_QUADS` 时只剩 1 个。
+fn max_path_tris(quads: usize) -> usize {
+    let base = quads * 4;
+    ((u16::MAX as usize) - base - 2) / 3 + 1
+}
+
+/// 把超出索引表达能力的数量**截断到上限并显式诊断**，绝不静默回绕。
+///
+/// 现有函数签名返回 `Vec<u16>` / `u32`，调用方无权处理 `Result`，所以这里选
+/// 「确定性跳过超出的图元 + 一次性诊断」：超出部分本帧不绘制，但已发出的索引
+/// 全部有效。截断前后的输出在 `quads <= MAX_QUADS` 时逐字节相同。
+fn cap_quads(quads: usize) -> usize {
+    if quads <= MAX_QUADS {
+        return quads;
+    }
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "[quad] 四边形数 {} 超过 u16 索引上限 {}；已截断（超出的图元本帧不绘制）",
+            quads, MAX_QUADS
+        );
+    });
+    MAX_QUADS
+}
+
+fn cap_path_tris(path_tris: usize, quads: usize) -> usize {
+    let cap = max_path_tris(quads);
+    if path_tris <= cap {
+        return path_tris;
+    }
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "[quad] 路径三角形数 {} 超过顶点基址 u16 上限 {}（已有 {} 个四边形）；已截断",
+            path_tris, cap, quads
+        );
+    });
+    cap
+}
+
 /// 把 `quads` 个四边形展开成可直接提交给 GPU 的索引序列。
 ///
 /// # 为什么必须展开
@@ -268,9 +369,12 @@ pub const INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
 /// 展开的成本：每个四边形 6 个 `u16`，139 个图元 = 1668 字节，一帧一次
 /// `memcpy` 量级。相比顶点流（28KB）可以忽略。
 pub fn expand_indices(quads: usize) -> Vec<u16> {
-    let mut out = Vec::with_capacity(quads * 6);
+    // checked 语义：`q * 4` 在 q <= MAX_QUADS 时必然可用 u16 表达。
+    let quads = cap_quads(quads);
+    let mut out = Vec::with_capacity(quads.saturating_mul(6));
     for q in 0..quads {
         let base = (q * 4) as u16;
+        debug_assert!(q.checked_mul(4).is_some_and(|b| b <= u16::MAX as usize));
         out.extend(INDICES.iter().map(|i| i + base));
     }
     out
@@ -294,7 +398,10 @@ pub fn expand_indices(quads: usize) -> Vec<u16> {
 /// `crate::base` 那两个后端里都已接好，混用两条路径反而多一处要维护的约定。
 /// 索引段的总长是 `quads*6 + tris*3` 个 `u16`，一帧几百字节，可以忽略。
 pub fn expand_indices_with_paths(quads: usize, path_tris: usize) -> (Vec<u16>, u32) {
-    let mut out = Vec::with_capacity(quads * 6 + path_tris * 3);
+    // 容量由 `expand_indices_with_paths_into` 在**截断之后**一次性 reserve ——
+    // 这里若用未截断的 `quads * 6 + path_tris * 3` 预算容量，超大输入会先在
+    // usize 上溢出，抢在 u16 诊断之前 panic。
+    let mut out = Vec::new();
     let start = expand_indices_with_paths_into(quads, path_tris, &mut out);
     (out, start)
 }
@@ -307,24 +414,84 @@ pub fn expand_indices_with_paths(quads: usize, path_tris: usize) -> (Vec<u16>, u
 /// 目标缓冲会被**清空后重填**（不是追加）—— 调用点想要"追加"时自己接一次即可，
 /// 这里不留歧义。
 pub fn expand_indices_with_paths_into(quads: usize, path_tris: usize, out: &mut Vec<u16>) -> u32 {
+    // 两个 cast 曾经都没有 guard：`q * 4` / `quads * 4` 一旦超过 u16 就回绕到
+    // 别的图元，`b + 1` / `b + 2` 同理。先截断数量，再做 checked 断言。
+    let quads = cap_quads(quads);
+    let path_tris = cap_path_tris(path_tris, quads);
     out.clear();
     // 一次性 `reserve` 到位，免得循环里反复判断容量（那条分支在稳态下永远不成立，
-    // 但每次迭代都要判）。
-    out.reserve(quads * 6 + path_tris * 3);
+    // 但每次迭代都要判）。上限内 `quads*6 + path_tris*3` 不会溢出 usize。
+    out.reserve(quads.saturating_mul(6).saturating_add(path_tris.saturating_mul(3)));
     for q in 0..quads {
         let base = (q * 4) as u16;
+        debug_assert!(q.checked_mul(4).is_some_and(|b| b <= u16::MAX as usize));
         out.extend(INDICES.iter().map(|i| i + base));
     }
     let path_start = out.len() as u32;
     // 路径段的顶点基址是 `quads * 4` —— 顶点流里 `solid` + `images` 在前。
     let base = (quads * 4) as u16;
     for t in 0..path_tris {
-        let b = base + (t * 3) as u16;
+        let offset = (t * 3) as u16;
+        debug_assert!(
+            (base as usize)
+                .checked_add(offset as usize)
+                .is_some_and(|b| b + 2 <= u16::MAX as usize)
+        );
+        let b = base + offset;
         out.push(b);
         out.push(b + 1);
         out.push(b + 2);
     }
     path_start
+}
+
+/// 索引展开的溢出门禁。
+#[cfg(test)]
+mod index_cap_tests {
+    use super::*;
+
+    #[test]
+    fn below_cap_is_byte_identical() {
+        let v = expand_indices(3);
+        assert_eq!(
+            v,
+            [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11]
+        );
+        let (v, start) = expand_indices_with_paths(2, 2);
+        assert_eq!(start, 12);
+        assert_eq!(
+            v,
+            [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 11, 12, 13]
+        );
+    }
+
+    #[test]
+    fn quad_count_over_cap_is_truncated_not_wrapped() {
+        let v = expand_indices(MAX_QUADS + 10_000);
+        assert_eq!(v.len(), MAX_QUADS * 6, "超出上限的图元必须被跳过");
+        for (q, chunk) in v.chunks_exact(6).enumerate() {
+            let base = (q * 4) as u16;
+            assert_eq!(chunk, [base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        // 最后一个四边形是 q = MAX_QUADS-1 = 16382，基址 65528、最大索引 65531；
+        // 再多加一个四边形基址才会撞 u16 上界（回绕到 0）。
+        assert_eq!(v[v.len() - 1], (MAX_QUADS as u16 - 1) * 4 + 3);
+    }
+
+    #[test]
+    fn path_triangles_never_overflow_the_vertex_base() {
+        // 满额四边形 + 海量三角形：只能再放 1 个三角形。
+        let (v, start) = expand_indices_with_paths(MAX_QUADS, usize::MAX / 3);
+        assert_eq!(start as usize, MAX_QUADS * 6);
+        assert_eq!(&v[start as usize..], &[65532, 65533, 65534]);
+
+        // 零四边形：最长路径段，最后一个索引必须仍是 65534 而不是回绕值。
+        let (v, start) = expand_indices_with_paths(0, usize::MAX / 3);
+        assert_eq!(start, 0);
+        assert_eq!(v.len(), 21845 * 3);
+        assert_eq!(&v[v.len() - 3..], &[65532, 65533, 65534]);
+        assert!(v.iter().all(|i| *i <= u16::MAX));
+    }
 }
 
 impl Vertex {
@@ -419,7 +586,8 @@ impl Vertex {
     ///
     /// 顶点布局复用了两个对字形**空闲**的通道：
     ///
-    /// - `shape` = [`GlyphMask::mode_code`]（0=覆盖率，1=SDF，2=MSDF，3/4=LCD）；
+    /// - `shape` = [`GlyphMask::mode_code`]（0=覆盖率，1=SDF，2=MSDF，3/4=LCD，
+    ///   5=彩色位图；Skia 开关下覆盖率改走 6=SKIA_A8 / 7=SKIA_LCD16）；
     ///   矩形分支仍把 `shape` 当角形状参数，两条分支互不干扰。
     /// - `corner.y` = 伪粗体阈值偏移（仅 MSDF/LCD 读）。
     ///
@@ -432,10 +600,14 @@ impl Vertex {
         uv: UvRect,
         mask: GlyphMask,
     ) -> [Vertex; 4] {
-        let mode = mask.mode_code();
+        let mode = glyph_shape_mode(mask);
         // 覆盖率路径沿用 `from_uv_rect` 的 corner.x = 0 约定：CPU 参考光栅靠它
         // 区分"采样 alpha"与"采样距离场"。
-        let w = if mode > 0.0 { mask.w().max(1e-5) } else { 0.0 };
+        let w = if mask.mode_code() > 0.0 {
+            mask.w().max(1e-5)
+        } else {
+            0.0
+        };
         Self::quad(
             rect,
             px,
@@ -487,7 +659,7 @@ impl Vertex {
             corner,
             half_size,
             kind: kind::GLYPH,
-            shape: mask.mode_code(),
+            shape: glyph_shape_mode(mask),
         })
     }
 
@@ -732,7 +904,7 @@ pub struct RenderReport {
     /// 能用系数对表达的 15 个混合模式（`Clear`..`Screen`）可以直接映射成 D3D 的混合
     /// 因子，不需要片元着色器配合；再往后的 14 个才需要 PS 变体。判据是
     /// [`as_coeff`](crate::filter::BlendMode::as_coeff)，见
-    /// [`blend_is_unimplemented`]。
+    /// `blend_is_unimplemented`。
     /// 本次写入的顶点字节数。
     ///
     /// ⚠ **`expand` 不填这个字段** —— 它由渲染器在顶点流算出来之后写入（见
@@ -925,7 +1097,7 @@ pub struct DrawRun {
     /// 要绑定的纹理名。`None` = 不换纹理绑定。
     ///
     /// 字形在 `solid` 段里但**也要采样**（字形图集）—— 它记 `None`，因为图集是
-    /// 渲染器全局绑的那一张，不参与逐批绑定；只有 [`Command::Image`](crate::paint::Command::Image)
+    /// 渲染器全局绑的那一张，不参与逐批绑定；只有 [`Command::Image`]
     /// 的纹理是逐段绑的。
     pub texture: Option<Rc<str>>,
     /// 该段的混合模式。
@@ -1579,6 +1751,9 @@ pub fn expand_range_translated_into(
                 if rect.width <= 0.0 || rect.height <= 0.0 {
                     continue;
                 }
+                // CSS 重叠曲线规则：半径之和超过边长时等比缩小，避免 SDF 里
+                // 四个角的圆弧互相穿插（skia `SkRRect::scaleRadii`）。
+                let fit_radius = radius.scaled_to_fit(rect.width, rect.height).radius;
                 // 描边单独画一遍环带，而不是把描边色混进填充 ——
                 // 混进去会让描边与填充重叠处被填充盖住。
                 let solid_before = out.solid.len();
@@ -1607,7 +1782,7 @@ pub fn expand_range_translated_into(
                                 rect,
                                 px,
                                 [fill.r, fill.g, fill.b, fill.a],
-                                [radius.radius, 0.0],
+                                [fit_radius, 0.0],
                                 shape.k,
                                 amount,
                                 bezel,
@@ -1618,7 +1793,7 @@ pub fn expand_range_translated_into(
                                 rect,
                                 px,
                                 [fill.r, fill.g, fill.b, fill.a],
-                                [radius.radius, 0.0],
+                                [fit_radius, 0.0],
                                 shape.k,
                             ));
                         }
@@ -1635,7 +1810,7 @@ pub fn expand_range_translated_into(
                             stroke_color.b,
                             stroke_color.a,
                         ],
-                        [radius.radius, stroke_w],
+                        [fit_radius, stroke_w],
                         shape.k,
                     ));
                     out.report.quads += 1;
@@ -1699,7 +1874,7 @@ pub fn expand_range_translated_into(
                     px,
                     [tint.r, tint.g, tint.b, tint.a],
                     uv,
-                    radius.radius,
+                    radius.scaled_to_fit(rect.width, rect.height).radius,
                     shape.k,
                 ));
                 push_run(
@@ -2145,3 +2320,33 @@ fn path_vertex_color_is_premultiplied() {
 #[cfg(test)]
 #[path = "../../tests/unit/render/quad_kind_branch_tests.rs"]
 mod kind_branch_tests;
+
+#[cfg(test)]
+mod skia_lcd16_shape_tests {
+    use super::{glyph_shape_mode, Vertex, SKIA_A8_MODE, SKIA_LCD16_MODE};
+    use crate::core::Rect;
+    use crate::paint::GlyphMask;
+
+    #[test]
+    fn skia_lcd16_selector_reaches_shape_channel() {
+        let mode = glyph_shape_mode(GlyphMask::SkiaLcd16);
+        assert_eq!(mode, SKIA_LCD16_MODE);
+        let v = Vertex::from_glyph_rect(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            (100.0, 100.0),
+            [1.0, 1.0, 1.0, 1.0],
+            crate::core::UvRect::new(0.0, 0.0, 0.5, 0.5),
+            GlyphMask::SkiaLcd16,
+        );
+        assert!(v.iter().all(|q| q.shape == SKIA_LCD16_MODE));
+    }
+
+    #[test]
+    fn non_skia_masks_keep_their_original_mode() {
+        assert_eq!(glyph_shape_mode(GlyphMask::Sdf { w: 0.3 }), 1.0);
+        assert_eq!(glyph_shape_mode(GlyphMask::ColorRgba), 5.0);
+        // Coverage 在 SKIA_TEXT=1 时会改走 6/7；此处只断言它不会掉进别的模式。
+        let m = glyph_shape_mode(GlyphMask::Coverage);
+        assert!(m == 0.0 || m == SKIA_A8_MODE || m == SKIA_LCD16_MODE);
+    }
+}

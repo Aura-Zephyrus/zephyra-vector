@@ -17,15 +17,19 @@
 //!   └ GlyphAtlas（CPU 位图）    ──►   upload_atlas(pixels) 一次
 //! ```
 
+use std::borrow::Cow;
+
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::core::{Color, Point, Rect, Size, UvRect};
-use crate::paint::{GlyphMask, GlyphQuad, TextureRef};
+use crate::paint::{GlyphMask, GlyphQuad, LcdOrder, TextureRef};
 
 use super::{
     atlas::AtlasRaster,
     hyphenation_opportunities, line_break_opportunities,
     sdf::{from_coverage, sdf_tier, SDF_PADDING, SDF_SPREAD},
-    FontMetrics, GlyphAtlas, GlyphSource, Line, PlacedGlyph, ShapedText, TextAlign,
-    TextDecorationMode, TextDecorationStyle, TextRender, TextStyle,
+    FontMetrics, FontStyle, GlyphAtlas, GlyphSource, Line, OpticalSizing, PlacedGlyph, ShapedText,
+    TextAlign, TextDecorationMode, TextDecorationStyle, TextRender, TextStyle, TextTransform,
 };
 
 /// 默认行高倍数。字体自带值缺失时用它。
@@ -40,10 +44,149 @@ pub const DEFAULT_LINE_HEIGHT: f32 = 1.2;
 ///
 /// 只在调用方**没有**显式给 embolden（且字形本身也不是合成粗体）时补这一档；
 /// 大字号本身笔芯足够厚，不需要也不该加粗。
-pub const SMALL_TEXT_EMBOLDEN: f32 = 0.2;
+///
+/// 2026-11 CLI 实测（真机截图 → luminance coverage + stroke-run 直方图）：
+/// 15px CJK，0.45 档 run 平均 2.390px / 1px 笔画 48.4% / 灰晕 11.27%，
+/// 但总墨量 0.2513 已高于真机 Edge(ClearType) 的 0.1994 —— 再往上加阈值
+/// 只会把灰晕变成糊边。`AbGlyphSource` 现在对小字号 CJK 用轮廓外扩派生一份
+/// 更粗实例（见 `synthetic_bold.rs`），笔芯在几何层面变宽；这里退回到 0.25，
+/// 只保留少量 SDF 补偿，避免墨量过载。
+pub const SMALL_TEXT_EMBOLDEN: f32 = 0.25;
 
 /// 需要补墨的显示字号上限（DIP）。超过这个字号，笔画天然够粗。
 pub const STEM_DARKEN_MAX_PX: f32 = 24.0;
+
+/// 图集键里的"CJK 轮廓加粗"标志位。
+///
+/// 图集是按 `(font, glyph, px)` 缓存的，而 15px 与 20px 共用 128 基准档；
+/// 若不加这一位，先栅格化的大字（无合成粗体）会被小字命中，得到错误的细笔画。
+/// 合法档位只有 128/256/512，最高位永远空闲。`rasterize` 前会把它掩掉。
+const BOLD_FLAG: u32 = 1 << 31;
+
+/// 图集键里的"合成斜体"标志位（G03）。
+///
+/// 没有 italic face 时字形走横向剪切，必须和正体分开缓存，否则先栅格化的
+/// 正体会被斜体请求命中，画面上完全没有倾斜。
+const ITALIC_FLAG: u32 = 1 << 30;
+
+/// 图集键里的"描边环"标志位（G09）。
+///
+/// 环 SDF 与正文 SDF 来自同一轮廓但编码不同，共用键会让正文被环替换。
+const STROKE_FLAG: u32 = 1 << 29;
+
+/// 送给 `rasterize_in` 之前必须掩掉的全部图集标志位。
+const ATLAS_FLAG_MASK: u32 = BOLD_FLAG | ITALIC_FLAG | STROKE_FLAG;
+
+/// Skia `SK_MAX_SIZE_FOR_LCDTEXT`：超过这个显示字号 LCD 子像素收益为负，
+/// 强制回退灰度（#2.2）。`LcdOrder` 是显示属性，这里只按显示字号判定。
+pub const LCD_MAX_PX: f32 = 48.0;
+
+/// 请求 LCD 但在大字号下强制灰度后的实际顺序。
+///
+/// 48px **可以**用 LCD，49px 起关闭（Skia 的阈值语义 `size > 48`）。
+pub fn effective_lcd(display_px: f32, requested: Option<LcdOrder>) -> Option<LcdOrder> {
+    if display_px <= LCD_MAX_PX {
+        requested
+    } else {
+        None
+    }
+}
+
+/// 排版与绘制共用的可变轴集合（C3 路径）。
+///
+/// `Auto`/`On` 时把 `opsz` 设成**实际绘制字号**；测量与绘制必须拿到同一份，
+/// 否则字宽按一个实例算、字形按另一个实例画，出现整体错位。调用方显式给过
+/// `opsz` 时尊重调用方。
+pub fn effective_variations(style: &TextStyle, px_size: f32) -> Vec<([u8; 4], f32)> {
+    let mut variations = style.variations.clone();
+    if matches!(
+        style.optical_sizing,
+        OpticalSizing::Auto | OpticalSizing::On
+    ) && !variations.iter().any(|(tag, _)| tag == b"opsz")
+    {
+        variations.push((*b"opsz", px_size));
+    }
+    variations
+}
+
+/// 合成斜体的剪切系数（正值 = 上半部向右倾斜，约 12°）。
+fn italic_shear(style: FontStyle) -> f32 {
+    match style {
+        FontStyle::Normal => 0.0,
+        FontStyle::Italic => 0.21,
+        FontStyle::Oblique => 0.27,
+    }
+}
+
+/// **逐字形**的合成剪切量（FIX 4）。
+///
+/// 回退链里选出的 face 决定要不要剪切：真斜体 face 的字形已经自带倾角，再剪切
+/// 就是双重倾斜；正体 face（例如回退链里的 CJK 字体）没有斜体字形，必须合成。
+/// 早先用「整个来源有没有斜体 face」做全局决定，混排时二者必错其一。
+///
+/// 未登记 face 元数据的来源（单字体替身）继续走旧路径：全斜体 / 全正体段落
+/// 的输出逐字节不变。
+fn shear_for_glyph(source_has_italic: bool, font_id: u32, style: &TextStyle) -> f32 {
+    if source_has_italic && crate::text::fontset::face_is_italic(font_id).unwrap_or(true) {
+        0.0
+    } else {
+        italic_shear(style.font_style)
+    }
+}
+
+/// 按字素簇施加 CSS `text-transform`（G06）。
+///
+/// 返回 `Cow`：`none` 时零分配；`uppercase`/`lowercase` 用 `char` 的大小写映射
+/// （可展开，如 `ß → SS`，所以结果按字素重建而不是等长替换）；`capitalize`
+/// 只把每个词的首个字母大写。CJK / 无大小写字符原样保留。
+pub fn transform_text(text: &str, transform: TextTransform) -> Cow<'_, str> {
+    match transform {
+        TextTransform::None => Cow::Borrowed(text),
+        TextTransform::Uppercase | TextTransform::Lowercase => {
+            let upper = matches!(transform, TextTransform::Uppercase);
+            let mut out = String::with_capacity(text.len());
+            for grapheme in text.graphemes(true) {
+                for ch in grapheme.chars() {
+                    if upper {
+                        out.extend(ch.to_uppercase());
+                    } else {
+                        out.extend(ch.to_lowercase());
+                    }
+                }
+            }
+            Cow::Owned(out)
+        }
+        TextTransform::Capitalize => {
+            let mut out = String::with_capacity(text.len());
+            let mut start_of_word = true;
+            for grapheme in text.graphemes(true) {
+                let mut first = true;
+                for ch in grapheme.chars() {
+                    if start_of_word && first && ch.is_alphabetic() {
+                        out.extend(ch.to_uppercase());
+                        start_of_word = false;
+                    } else {
+                        out.push(ch);
+                        if !ch.is_alphanumeric() {
+                            start_of_word = true;
+                        }
+                    }
+                    first = false;
+                }
+            }
+            Cow::Owned(out)
+        }
+    }
+}
+
+/// 这个字形在当前显示字号下是否需要独立的一份加粗位图。
+fn bold_atlas_px(tier: u32, display_px: f32, is_cjk: bool) -> u32 {
+    if is_cjk && display_px <= STEM_DARKEN_MAX_PX {
+        tier | BOLD_FLAG
+    } else {
+        tier
+    }
+}
 
 /// 计算这一帧、这个字形的有效 embolden。
 fn effective_embolden(style: &TextStyle, glyph_embolden: f32, display_px: f32) -> f32 {
@@ -161,16 +304,23 @@ fn push_decoration(
 }
 
 /// 把一个字形放进图集；命中只 `touch`（刷新 LRU），不栅格化。
+///
+/// `shear` 非 0 时对栅格做合成斜体剪切，`stroke_half_px` 非 0 时另外派生一份
+/// 描边环（独立图集键）。两者都作用在**同一份 SDF** 上，因此正文与环的像素
+/// 几何天然对齐。
 fn ensure_glyph<S: GlyphSource>(
     atlas: &mut GlyphAtlas,
     source: &mut S,
     font_id: u32,
     glyph_id: u32,
-    px: u32,
+    key: u32,
+    shear: f32,
+    stroke_half_px: f32,
 ) {
-    if atlas.touch(font_id, glyph_id, px).is_some() {
+    if atlas.touch(font_id, glyph_id, key).is_some() {
         return;
     }
+    let px = key & !ATLAS_FLAG_MASK;
     let r = source
         .rasterize_in(font_id, glyph_id, px)
         .unwrap_or(AtlasRaster {
@@ -182,7 +332,550 @@ fn ensure_glyph<S: GlyphSource>(
             base_px: px as f32,
             is_bitmap: false,
         });
-    atlas.get_or_insert(font_id, glyph_id, px, Some(r));
+    let r = super::synthetic_bold::shear_sdf(r, shear);
+    let ring = (stroke_half_px > 0.0 && !r.sdf.is_empty() && !r.is_bitmap)
+        .then(|| super::text_stroke::ring_raster(&r, stroke_half_px));
+    atlas.get_or_insert(font_id, glyph_id, key, Some(r));
+    if let Some(ring) = ring {
+        atlas.get_or_insert(font_id, glyph_id, key | STROKE_FLAG, Some(ring));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Skia 1:1 纯 Rust 路径（`ZEPHYRA_SKIA_TEXT=1`）。
+//
+// 这条路径不改变 shader / DXBC：字形遮罩按 Skia 的 A8 覆盖率语义生成，写进
+// 现有 RGBA8 图集的 alpha 平面，由 `GlyphMask::Coverage`（shader mode 0）采样。
+// 这样 A/B 只切换 CPU 侧算法，GPU 侧逐字节保持一致。
+// ---------------------------------------------------------------------------
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+type CacheQuad = super::text_cache::GlyphQuad;
+type CacheKey = super::text_cache::CacheKey;
+type Conic = super::skia_edges::ConicPoint;
+type ConicContour = super::skia_edges::ConicContour;
+type CacheMask = super::text_cache::Mask;
+type CacheMode = super::text_cache::MaskMode;
+type CacheToken = super::text_cache::AtlasTokenKey;
+
+/// `SkGlyph::PackIDSkPoint` 的 2 bit X 相位：`(frac(x)+1)*4 & 3`
+/// （`src/core/SkGlyph.h:148-193`，P05）。
+fn skia_phase(pen_x: f32) -> u32 {
+    let frac = pen_x - pen_x.floor();
+    (((frac + 1.0) * 4.0) as u32) & 3
+}
+
+/// 小字 CJK 的合成粗体：在 conic 点上复用 `synthetic_bold::offset_contours` 的
+/// 法线 miter 位移（逐条轮廓单独算，保持 on/off-curve 标志），不用 N=8 折线替换轮廓。
+fn bold_conics(conics: Vec<ConicContour>, distance: f32) -> Vec<ConicContour> {
+    if distance <= 0.0 {
+        return conics;
+    }
+    conics
+        .into_iter()
+        .map(|c| {
+            let polyline: Vec<(f32, f32)> = c.iter().map(|p| (p.x, p.y)).collect();
+            let grown = super::synthetic_bold::offset_contours(&[polyline], distance);
+            match grown.first() {
+                Some(g) if g.len() == c.len() => c
+                    .iter()
+                    .zip(g.iter())
+                    .map(|(p, &(x, y))| Conic::new(x, y, p.on_curve))
+                    .collect(),
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+/// `hinting` 解析出的 mask mode → `text_cache` 重新导出的同语义类型。
+/// 两者来自同一份 `gpu_oracle.rs` 的 `#[path]` 副本，按 code 显式映射。
+fn cache_mode(mode: super::gpu_oracle::MaskMode) -> CacheMode {
+    match mode {
+        super::gpu_oracle::MaskMode::Coverage => CacheMode::Coverage,
+        super::gpu_oracle::MaskMode::Sdf => CacheMode::Sdf,
+        super::gpu_oracle::MaskMode::Msdf => CacheMode::Msdf,
+        super::gpu_oracle::MaskMode::LcdRgb => CacheMode::LcdRgb,
+        super::gpu_oracle::MaskMode::LcdBgr => CacheMode::LcdBgr,
+        super::gpu_oracle::MaskMode::ColorRgba => CacheMode::ColorRgba,
+    }
+}
+
+/// Skia 路径是否产出真正的 LCD16 每通道覆盖率并走 shader mode 7。
+///
+/// 与 `render/quad.rs::glyph_shape_mode` 的 `GlyphMask::SkiaLcd16 →
+/// SKIA_LCD16_MODE(7)` 对齐：只要 Skia 1:1 路径开着，CPU 侧就产出
+/// `Mask::Lcd16`（5/6/5 + 12-tap FIR），GPU 侧用单个 correcting LUT
+/// 逐通道校正。关闭时逐字节沿用原来的 A8 / MSDF 路径。
+#[inline]
+fn skia_lcd16_active() -> bool {
+    super::skia_text_enabled()
+}
+
+/// 图集键：低 16 位显示字号，`phase<<16`，CJK 合成粗体标志 `1<<24`，
+/// bit25 是 LCD16（mode 7）标志 —— 切换 A8↔LCD16 时键必然不同，旧遮罩不会命中。
+fn skia_atlas_px(display_px: f32, pen_x: f32, cjk: bool) -> u32 {
+    (display_px.max(1.0).round() as u32)
+        | (skia_phase(pen_x) << 16)
+        | if cjk && display_px <= STEM_DARKEN_MAX_PX {
+            1 << 24
+        } else {
+            0
+        }
+        | if skia_lcd16_active() { 1 << 25 } else { 0 }
+}
+
+/// 挂在一座 `TextStack` 上的 Skia 流水线状态。
+///
+/// `sfnt` 提供字形/轮廓/度量，`shaper` 提供 BiDi + 连字 + 步进，
+/// `hinting` 提供 kNone 相位与 roundOut 边界，`coverage_raster` 生成 A8，
+/// `text_cache` 负责 strike / mask / bulk token / quad 批次，
+/// `skia_math` + `gpu_oracle` 提供字节精确常量与 shader 数学 oracle。
+pub struct SkiaTextPipeline {
+    font_id: u32,
+    bytes: Vec<u8>,
+    /// A8 路径保持线性：shader mode 6 负责唯一一次 LUT。
+    lut: super::coverage_raster::GammaTables,
+    /// LCD16 路径的字节精确 Skia LUT（contrast 0.5 / gamma 0，8×256）。
+    /// Skia 在 5/6/5 打包**之前**逐通道查这张表（SkScalerContext.cpp:430-443）。
+    correcting_lut: [u8; 2048],
+    /// Wave-2 G 已公开 `Mask` / `MaskMode` / `AtlasTokenKey`，这里直接用
+    /// `AtlasCache` 做 LRU + 世代语义，不再自建 HashMap 与本地 RGBA 打包。
+    cache: RefCell<super::text_cache::AtlasCache>,
+    bulk: RefCell<super::text_cache::GlyphDataBulk>,
+    /// 本流水线真正产出过遮罩的图集键，用来逐字形选择 Coverage/MSDF 模式。
+    produced: RefCell<HashSet<(u32, u32, u32)>>,
+    /// `gpu_oracle` 复算的 LUT 探针（Skia 默认 contrast/gamma）。
+    pub oracle_byte: u8,
+}
+
+impl SkiaTextPipeline {
+    fn new() -> Option<Self> {
+        let path = std::env::var("ZEPHYRA_FONT").ok()?;
+        let bytes = std::fs::read(&path).ok()?;
+        // 构造时就验证 SFNT 可解析；之后每次按需重解析表目录（成本极低）。
+        super::sfnt::FontRef::new(&bytes).ok()?;
+        // A8 遮罩保持 4× FIR 后的原始覆盖率：shader mode 6 做唯一一次 LUT。
+        // LCD16 则在 CPU 侧、565 打包之前查字节精确的 Skia 表；shader mode 7
+        // 只做整数 LCD blit（其第二次 LUT 由 shader 所有者同步移除）。
+        let lut = super::coverage_raster::GammaTables::linear();
+        let contrast = super::skia_math::SK_GAMMA_CONTRAST;
+        let gamma = super::skia_math::SK_GAMMA_EXPONENT;
+        let correcting_lut = super::skia_math::build_lut(contrast, gamma);
+        let row = super::gpu_oracle::skia_build_correcting_lut(
+            0,
+            contrast,
+            super::gpu_oracle::luma_mode_for_gamma(gamma),
+            gamma,
+        );
+        Some(Self {
+            font_id: 0,
+            bytes,
+            lut,
+            correcting_lut,
+            cache: RefCell::new(super::text_cache::AtlasCache::new(
+                super::atlas::ATLAS_SIZE,
+                super::atlas::ATLAS_SIZE,
+                64 << 20,
+            )),
+            bulk: RefCell::new(super::text_cache::GlyphDataBulk::new(4096)),
+            produced: RefCell::new(HashSet::new()),
+            oracle_byte: row[255],
+        })
+    }
+
+    pub fn font_id(&self) -> u32 {
+        self.font_id
+    }
+
+    /// 已由 Skia 路径产出遮罩的图集键数量（诊断用）。
+    pub fn produced_glyph_count(&self) -> usize {
+        self.produced.borrow().len()
+    }
+
+    fn font(&self) -> super::sfnt::FontRef<'_> {
+        super::sfnt::FontRef::new(&self.bytes).expect("构造时已验证字体字节")
+    }
+
+    /// `shaper` 自带一份 `#[path]` 引入的 `sfnt`，其 `FontShapeSource` 只为该类型
+    /// 实现；这里给出对应视图，两份解析器读的是同一份字体字节。
+    fn shape_font(&self) -> super::shaper::sfnt::FontRef<'_> {
+        super::shaper::sfnt::FontRef::new(&self.bytes).expect("构造时已验证字体字节")
+    }
+
+    /// P20：`shaper` 的 BiDi / GSUB（feature 门控）/ 回退 / 位置结果 → core 的 `ShapedRun`。
+    ///
+    /// 同时经 `text_cache::merge_runs` 合并相邻同字体 run（O43），
+    /// 合并后的顺序即 glyph 的最终视觉顺序。
+    /// Wave-2 E 的门控已落地：直接传 `FontRef`，用参考 feature 集整形，
+    /// 不再需要此前屏蔽全部替换/连字的 `SafeShapeFont` 适配器。
+    fn shape_runs(&self, text: &str, style: &TextStyle) -> Option<Vec<super::ShapedRun>> {
+        let size = style.effective_size().max(1.0);
+        let font = self.shape_font();
+        let entry = super::shaper::FontEntry::new(self.font_id, &font, size);
+        let direction = match style.direction {
+            super::TextDirection::Auto => super::shaper::TextDirection::Auto,
+            super::TextDirection::Ltr => super::shaper::TextDirection::Ltr,
+            super::TextDirection::Rtl => super::shaper::TextDirection::Rtl,
+        };
+        let features = super::shaper::ShapeFeatures::reference();
+        let detailed =
+            super::shaper::shape_detailed_with_features(text, &[entry], direction, Some(&features));
+        if detailed.is_empty() {
+            return None;
+        }
+
+        // 先扁平化 cluster / font / bidi，顺序与下面交给 merge_runs 的保持一致。
+        let mut meta: Vec<(u32, std::ops::Range<usize>, u8)> = Vec::new();
+        let mut runs = Vec::with_capacity(detailed.len());
+        for r in &detailed {
+            for (_, cluster) in r.glyphs.iter().zip(r.clusters.iter()) {
+                meta.push((r.font_id, cluster.clone(), r.bidi_level));
+            }
+            runs.push(super::text_cache::TextRun {
+                font_id: r.font_id.min(u16::MAX as u32) as u16,
+                positioning: super::text_cache::GlyphPositioning::Full,
+                offset_y: 0.0,
+                glyphs: r.glyphs.clone(),
+                positions: r.positions.iter().map(|p| [p.x, p.y]).collect(),
+            });
+        }
+        let merged = super::text_cache::merge_runs(runs);
+        let mut cursor = 0usize;
+        let mut out = Vec::with_capacity(merged.len());
+        for run in &merged {
+            let mut glyphs = Vec::with_capacity(run.glyphs.len());
+            let mut pen = 0.0f32;
+            for (&gid, pos) in run.glyphs.iter().zip(run.positions.iter()) {
+                let advance = super::shaper::FontShapeSource::advance_px(&font, gid, size, 1.0);
+                let Some(&(fid, ref cluster, _level)) = meta.get(cursor) else {
+                    break;
+                };
+                cursor += 1;
+                // Skia `check_glyph_position` 的同款 NaN-safe 守卫（O38）。
+                if !super::text_cache::glyph_position_valid([pos[0], pos[1]]) {
+                    continue;
+                }
+                glyphs.push(super::ShapedGlyph {
+                    glyph_id: gid as u32,
+                    font_id: fid,
+                    cluster: cluster.clone(),
+                    advance,
+                    offset: Point::new(pos[0] - pen, -pos[1]),
+                    color_glyph: false,
+                    embolden: 0.0,
+                });
+                pen += advance;
+            }
+            let rtl = meta
+                .get(cursor.saturating_sub(1))
+                .map(|&(_, _, level)| level % 2 == 1)
+                .unwrap_or(false);
+            out.push(super::ShapedRun {
+                glyphs,
+                rtl,
+                script: "",
+            });
+        }
+        Some(out)
+    }
+
+    /// 把缓存里的最终覆盖率按 `text_cache::normalize_mask_for_rgba8` 的规则铺进
+    /// 图集的 RGBA8 槽位（四周补 SDF_PADDING 像素的零，供 shader 采样）。
+    #[allow(clippy::too_many_arguments)] // 参数与 AtlasRaster 的字段一一对应
+    fn padded_raster(
+        &self,
+        mask: &CacheMask,
+        width: usize,
+        height: usize,
+        offset: Point,
+        base_px: f32,
+        font_id: u32,
+        glyph_id: u32,
+        px: u32,
+    ) -> AtlasRaster {
+        let rgba = super::text_cache::normalize_mask_for_rgba8(mask);
+        let pad = SDF_PADDING as usize;
+        let (pw, ph) = (width + 2 * pad, height + 2 * pad);
+        let mut padded = vec![0u8; pw * ph * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let src = (y * width + x) * 4;
+                if src + 4 > rgba.len() {
+                    continue;
+                }
+                let dst = ((y + pad) * pw + x + pad) * 4;
+                padded[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+        self.produced.borrow_mut().insert((font_id, glyph_id, px));
+        AtlasRaster {
+            offset,
+            width: width as u32,
+            height: height as u32,
+            sdf: padded,
+            spread: SDF_SPREAD,
+            base_px,
+            is_bitmap: false,
+        }
+    }
+
+    /// LCD16 的 Skia 顺序：4× FIR 字节 → **每通道 correcting LUT** → 5/6/5 打包。
+    ///
+    /// FIR 用 `skia_edges::rasterize_lcd_intermediate_skia`（conic-aware 解析边）
+    /// 产生 4× 子样本，再复用 `coverage_raster::pack_4x_h_rows`（byte-exact，
+    /// 272/256 墨扩散保留）；这里只在打包前插入 `SkMaskGamma` 的表查找
+    ///（`SkScalerContext.cpp:430-443`），之后 shader mode 7 只做整数 LCD blit。
+    ///
+    /// 行索引按 `SkMaskGamma.h:229-245` 的 `(channel >> 5) * 256`；`src_rgb` 用
+    /// REF_VERDICT.md 钉住的 (231,240,244)，三通道 bucket 都是 7。
+    fn skia_lcd16_mask(
+        &self,
+        contours: &[ConicContour],
+        scale: f32,
+        ink_origin: (f32, f32),
+        width: usize,
+        height: usize,
+        phase: u32,
+    ) -> CacheMask {
+        const TEXT_RGB: [u8; 3] = [231, 240, 244];
+        const SPP: usize = 4;
+        let sample_width = (width.saturating_sub(2)) * SPP;
+        // 与 `skia_edges` 的 live 测试一致：conics 是**字体单位/y-up**，由
+        // scale + ink_origin 折叠成墨迹相对的 y-down 设备坐标；`ink_conics_from_font`
+        // 已经做过这一步，若再传它会导致 y 二次翻转、遮罩全空。相位只在这里施加一次。
+        let src = super::skia_edges::rasterize_lcd_intermediate_skia(
+            contours,
+            scale,
+            ink_origin,
+            (-1, 0),
+            width,
+            height,
+            (phase, 0),
+            false,
+            SPP,
+            super::coverage_raster::FillRule::NonZero,
+        );
+        let rows = super::coverage_raster::pack_4x_h_rows(&src, sample_width, height, false);
+        let buckets = [
+            (TEXT_RGB[0] >> 5) as usize * 256,
+            (TEXT_RGB[1] >> 5) as usize * 256,
+            (TEXT_RGB[2] >> 5) as usize * 256,
+        ];
+        let mut out = Vec::with_capacity(height * width);
+        for row in rows {
+            for [r, g, b] in row {
+                let corrected = [
+                    self.correcting_lut[buckets[0] + r as usize],
+                    self.correcting_lut[buckets[1] + g as usize],
+                    self.correcting_lut[buckets[2] + b as usize],
+                ];
+                out.push(super::coverage_raster::pack_888_to_rgb16(
+                    corrected[0],
+                    corrected[1],
+                    corrected[2],
+                ));
+            }
+        }
+        CacheMask::Lcd16(out)
+    }
+
+    /// P06/P07：`hinting` 决定遮罩格式，`sfnt`+`msdf` 提供轮廓，
+    /// `coverage_raster` 产出 4× A8 + FIR 的 A8 覆盖率，`text_cache` 缓存。
+    fn raster_glyph(&self, font_id: u32, glyph_id: u32, px: u32) -> Option<AtlasRaster> {
+        if font_id != self.font_id || glyph_id > u16::MAX as u32 || px == 0 {
+            return None;
+        }
+        let gid = glyph_id as u16;
+        // 高 16 位携带 Skia 的 2 bit 子像素相位，bit24 是 CJK 合成粗体标志；
+        // 低位是显示字号。
+        let size = (px & 0xFFFF) as f32;
+        let phase_x = (px >> 16) & 3;
+        let cjk_bold = (px >> 24) & 1 != 0;
+        let phase_x_f = phase_x as f32 / 4.0;
+        let font = self.font();
+        let upem = font.units_per_em().ok()? as f32;
+        // mode 7 要求图集是 5/6/5 每通道覆盖率，所以向 hinting 请求 LcdRgb
+        // （RGB 水平排列）；小字号/未知几何原本会被降级成 Coverage，但这里
+        // 显式传 RgbH + 单位矩阵，且下面 `a8_from_lcd: false` 强制产出
+        // Mask::Lcd16。非 Skia 路径（本函数只在 Skia 路径上调用）请求不变。
+        let requested_mode = if skia_lcd16_active() {
+            super::gpu_oracle::MaskMode::LcdRgb
+        } else {
+            super::gpu_oracle::MaskMode::Coverage
+        };
+        let mask_options = super::hinting::mask_options_for_size(
+            requested_mode,
+            size,
+            super::hinting::PixelGeometry::RgbH,
+            super::hinting::Post2x2::identity(),
+        );
+        // 相位只应用一次：这里把 phase/4 传给 adjust_outline **只为 roundOut 出
+        // 正确的整数遮罩盒**（SkGlyph.cpp:693-731 的 RoundingSpec；
+        // SkScalerContext.cpp:211-223 的 SaturateGlyphBounds）；我们丢弃它返回的
+        // points，真正平移样本的是下面 rasterize_lcd_intermediate 的 phase
+        //（SkScalerContext.cpp:915-922 把子像素偏移施加到路径）。二者不是两次平移。
+        let rounding =
+            super::gpu_oracle::rounding_spec(true, super::gpu_oracle::AxisAlignment::None);
+        let adjusted =
+            super::hinting::adjust_outline(&font, gid, size, 1.0, phase_x_f, 0.0, rounding).ok()?;
+        let w = adjusted.saturated.width as usize;
+        let h = adjusted.saturated.height as usize;
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return None;
+        }
+        // FIR 的水平卤绕要在墨迹左右各多 1 像素（SkScalerContext.cpp:637-639），
+        // 所以遮罩宽度是 w+2，落点左移 1 像素。
+        let mask_w = w + 2;
+        // 缓存键必须带真实遮罩格式：mode 7 产出的是 Lcd16，因此即使大字号
+        // （>48px）被 mask_options_for_size 降级成 Coverage，也要按 LcdRgb
+        // 缓存，否则旧的 A8 条目会被误命中（见 skia_atlas_px 的 bit25）。
+        let cache_mode = if skia_lcd16_active() {
+            CacheMode::LcdRgb
+        } else {
+            cache_mode(mask_options.mode)
+        };
+        let key = CacheKey::new(
+            super::text_cache::FontIdentity::from_bytes(&self.bytes),
+            CacheToken {
+                font_id: self.font_id.min(u16::MAX as u32) as u16,
+                glyph_id: gid,
+                phase_x: (phase_x & 3) as u8,
+                phase_y: (adjusted.phase_y & 3) as u8,
+                mask_mode: cache_mode,
+                px_size: size.min(u16::MAX as f32) as u16,
+                hinting: 0,
+                contrast_internal: super::skia_math::DEFAULT_CONTRAST_Q,
+                gamma_internal: super::skia_math::DEFAULT_GAMMA_Q,
+            },
+        );
+        let offset = Point::new(
+            adjusted.bbox.left as f32 - 1.0,
+            -adjusted.bbox.bottom as f32,
+        );
+
+        if let Some(entry) = self.cache.borrow_mut().get(&key) {
+            return Some(self.padded_raster(
+                &entry.mask,
+                mask_w,
+                h,
+                offset,
+                size,
+                font_id,
+                glyph_id,
+                px,
+            ));
+        }
+
+        // Skia 路径的轮廓源是 conic-aware 解析边（保留 TrueType on/off-curve 标志），
+        // 不再是 `msdf::outline_contours` 的 N=8 均匀折线。取**字体单位/y-up**的
+        // conic 点（与 `skia_edges` 的 live 测试同口径）；缩放/翻转交给下面的矩阵。
+        // HANDOFF 里写的 `ink_conics_from_font` 已经完成缩放与 y 翻转，再送进矩阵会
+        // 二次翻转、遮罩全空（实测 Latin/CJK 全零），因此这里用的是 parse_conic_contours。
+        let conics = super::skia_edges::parse_conic_contours(&self.bytes, gid, &[]);
+        if conics.is_empty() {
+            return None;
+        }
+        let scale = size / upem;
+        // `analytic_contours_device` 用 (tx=-ink_origin.x, ty=ink_origin.y)：
+        // x = px*scale - x_min*scale，y = y_max*scale - py*scale，
+        // 故 ink_origin = (left, bottom)，与 skia_edges live 测试一致。
+        let ink_origin = (adjusted.bbox.left as f32, adjusted.bbox.bottom as f32);
+        // 与基线 `AbGlyphSource::set_synthetic_bold` 同档，避免小字 CJK 缺墨；
+        // 位移仍由 `offset_contours` 的法线 miter 算出，但施加在 conic 点上（字体单位）。
+        let conics = if cjk_bold {
+            let base_d = if size <= 16.0 {
+                1.8
+            } else if size <= super::stack::STEM_DARKEN_MAX_PX {
+                1.0
+            } else {
+                0.0
+            };
+            bold_conics(
+                conics,
+                base_d * size / super::sdf::SDF_BASE_PX as f32 / scale,
+            )
+        } else {
+            conics
+        };
+        // 相位只在栅格化矩阵里施加一次（generate_mask_skia /
+        // rasterize_lcd_intermediate_skia 的 phase），conic 点本身不平移。
+        // mode 7（LCD16）：4× FIR → Skia LUT → 565，全部在 CPU 完成；
+        // mode 6（A8）：4× FIR → (r+g+b)/3，保持原始覆盖率，由 shader 做唯一 LUT。
+        let cache_mask = if skia_lcd16_active() {
+            self.skia_lcd16_mask(&conics, scale, ink_origin, mask_w, h, phase_x)
+        } else {
+            let mask = super::skia_edges::generate_mask_skia(
+                &conics,
+                scale,
+                ink_origin,
+                (-1, 0),
+                mask_w,
+                h,
+                (phase_x, 0),
+                [255, 255, 255],
+                &self.lut,
+                &super::coverage_raster::LcdConfig {
+                    a8_from_lcd: true,
+                    ..Default::default()
+                },
+                super::coverage_raster::FillRule::NonZero,
+                false,
+            );
+            match mask {
+                super::coverage_raster::Mask::A8(v) => CacheMask::A8(v),
+                super::coverage_raster::Mask::Lcd16(v) => CacheMask::Lcd16(v),
+            }
+        };
+        let empty = match &cache_mask {
+            CacheMask::A8(v) => v.iter().all(|&x| x == 0),
+            CacheMask::Lcd16(v) => v.iter().all(|&x| x == 0),
+        };
+        if empty {
+            return None;
+        }
+        let _ = self.cache.borrow_mut().ensure_mask(
+            key,
+            cache_mask.clone(),
+            mask_w as u32,
+            h as u32,
+            SDF_PADDING,
+            cache_mode,
+        );
+        let generation = super::text_cache::fnv1a64_bytes(&self.bytes);
+        let mut bulk = self.bulk.borrow_mut();
+        if bulk.begin(generation) {
+            bulk.commit_rebuild(generation);
+        }
+        let plots = bulk.plot_count();
+        bulk.refresh_bulk_if_final(plots);
+        drop(bulk);
+        Some(self.padded_raster(&cache_mask, mask_w, h, offset, size, font_id, glyph_id, px))
+    }
+}
+
+fn ensure_skia_glyph(
+    pipeline: &SkiaTextPipeline,
+    atlas: &mut GlyphAtlas,
+    font_id: u32,
+    glyph_id: u32,
+    px: u32,
+) -> bool {
+    if atlas.touch(font_id, glyph_id, px).is_some() {
+        return true;
+    }
+    let Some(raster) = pipeline.raster_glyph(font_id, glyph_id, px & !BOLD_FLAG) else {
+        return false;
+    };
+    pipeline
+        .produced
+        .borrow_mut()
+        .insert((font_id, glyph_id, px));
+    atlas
+        .get_or_insert(font_id, glyph_id, px, Some(raster))
+        .is_some()
 }
 
 /// 文本栈：把字符流变成可绘制的字形。
@@ -191,6 +884,8 @@ pub struct TextStack<S: GlyphSource> {
     atlas: GlyphAtlas,
     /// 无字体模式：所有测量返回零、不产出字形。
     disabled: bool,
+    /// `ZEPHYRA_SKIA_TEXT=1` 时挂载的纯 Rust 流水线；`None` 时原路径逐字节不变。
+    skia: Option<SkiaTextPipeline>,
 }
 
 impl<S: GlyphSource> TextStack<S> {
@@ -200,6 +895,9 @@ impl<S: GlyphSource> TextStack<S> {
             source,
             atlas: GlyphAtlas::new(),
             disabled: false,
+            skia: super::skia_text_enabled()
+                .then(SkiaTextPipeline::new)
+                .flatten(),
         }
     }
 
@@ -216,6 +914,9 @@ impl<S: GlyphSource> TextStack<S> {
             source,
             atlas: GlyphAtlas::with_size(side),
             disabled: false,
+            skia: super::skia_text_enabled()
+                .then(SkiaTextPipeline::new)
+                .flatten(),
         }
     }
 
@@ -251,6 +952,9 @@ impl<S: GlyphSource> TextStack<S> {
             source,
             atlas: GlyphAtlas::with_policy(side, policy),
             disabled: false,
+            skia: super::skia_text_enabled()
+                .then(SkiaTextPipeline::new)
+                .flatten(),
         }
     }
 
@@ -277,6 +981,16 @@ impl<S: GlyphSource> TextStack<S> {
         &mut self.source
     }
 
+    /// 当前是否真的在跑 Skia 1:1 纯 Rust 路径。
+    pub fn skia_text_active(&self) -> bool {
+        self.skia.is_some()
+    }
+
+    /// Skia 流水线诊断句柄（仅在开关生效且字体可读时为 `Some`）。
+    pub fn skia_pipeline(&self) -> Option<&SkiaTextPipeline> {
+        self.skia.as_ref()
+    }
+
     /// **无字体模式**：不产出任何字形，所有测量返回零尺寸。
     ///
     /// 用于"这台机器找不到字体"的降级 —— 文本节点于是既不占空间也不绘制，其余
@@ -286,6 +1000,7 @@ impl<S: GlyphSource> TextStack<S> {
             source,
             atlas: GlyphAtlas::new(),
             disabled: true,
+            skia: None,
         }
     }
 
@@ -392,7 +1107,16 @@ impl<S: GlyphSource> TextStack<S> {
                 }
 
                 let line_text = &para[start..end];
-                let runs = self.source.shape(line_text, style);
+                // Skia 路径：BiDi / 连字 / kern / 回退由 shaper 决定，再按
+                // text_cache 的 run-merge 结果排序；失败时逐字节退回原整形器。
+                let skia_runs = self
+                    .skia
+                    .as_ref()
+                    .and_then(|p| p.shape_runs(line_text, style));
+                let runs = match skia_runs {
+                    Some(r) => r,
+                    None => self.source.shape(line_text, style),
+                };
 
                 let mut glyphs: Vec<PlacedGlyph> = Vec::new();
                 // 与 glyphs 平行：该字形的字素簇是否以空白开头（两端对齐的拉伸点）。
@@ -491,10 +1215,32 @@ impl<S: GlyphSource> TextStack<S> {
                 px_size: 0.0,
             };
         }
-        self.source.set_variations(&style.variations);
+        // G06：大小写变换必须在 BiDi / 断行 / 整形之前完成，否则字素簇边界与
+        // `line_break_opportunities` 的偏移都会指向变换前的文本。`none` 是 Cow::Borrowed。
+        let transformed = transform_text(text, style.text_transform);
+        let text = transformed.as_ref();
+
         self.source.set_palette(style.palette);
-        let px_size = style.effective_size().max(1.0);
-        let metrics = self.source.metrics(px_size);
+        let base_px = style.effective_size().max(1.0);
+        // G13 / font-size-adjust：CSS 语义是"把 x-height 比调整到给定值"。
+        // 用 base_px 下量到的 x_height 求实际字号；测量与绘制都用同一个 px_size。
+        let base_metrics = self.source.metrics(base_px);
+        let px_size = match style.font_size_adjust {
+            Some(adjust) if adjust.is_finite() && adjust > 0.0 => match base_metrics {
+                Some(m) if m.x_height > 0.0 => (base_px * adjust * base_px / m.x_height).max(1.0),
+                _ => base_px,
+            },
+            _ => base_px,
+        };
+        // C3 + G13 / font-optical-sizing：opsz 轴用实际绘制字号，且排版与绘制
+        // 必须共用同一份轴设置。
+        let variations = effective_variations(style, px_size);
+        self.source.set_variations(&variations);
+        let metrics = if (px_size - base_px).abs() > 1e-6 {
+            self.source.metrics(px_size)
+        } else {
+            base_metrics
+        };
         let line_height = resolved_line_height(style, px_size, metrics);
 
         // 空文本：返回**零行**而不是"一行空行"。
@@ -521,7 +1267,12 @@ impl<S: GlyphSource> TextStack<S> {
                 if let Some(last) = lines.last_mut() {
                     let ell = style.ellipsis.as_deref().unwrap_or("…");
                     let mut ell_glyphs = Vec::new();
-                    for run in self.source.shape(ell, style) {
+                    let skia_ell = self.skia.as_ref().and_then(|p| p.shape_runs(ell, style));
+                    let ell_runs = match skia_ell {
+                        Some(r) => r,
+                        None => self.source.shape(ell, style),
+                    };
+                    for run in ell_runs {
                         for g in run.glyphs {
                             ell_glyphs.push(PlacedGlyph {
                                 glyph_id: g.glyph_id,
@@ -704,10 +1455,32 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
             "ShapedText::px_size 为 0 —— 排版时没填？手搭的 ShapedText 要自己填"
         );
         // 绘制前同步可变轴：栅格化与 MSDF 轮廓都必须用与排版同一份实例。
-        self.source.set_variations(&style.variations);
+        // opsz 由 effective_variations 按 display_px 重算，不能读 style.variations
+        // 原样（那会把排版时写入的 opsz 丢掉，测量与绘制实例不一致）。
+        let variations = effective_variations(style, display_px);
+        self.source.set_variations(&variations);
         self.source.set_palette(style.palette);
+        // 小字号 CJK 的轮廓级合成粗体：图集还没有这份字形时才会真正栅格化，
+        // 所以必须在第一趟之前设好（见下方 ensure_glyph）。
+        self.source.set_synthetic_bold(display_px);
         // 按显示字号选 SDF 基准档：大字号用 128/256，保证只缩小不放大。
-        let px = sdf_tier(display_px);
+        let tier = sdf_tier(display_px);
+        // 加粗位图用独立键：`px` 仍是逻辑基准档，供装饰线等只读路径使用。
+        let px = tier;
+        // G03 / FIX 4：剪切必须**逐字形**决定。回退链可能同时含真斜体 face
+        // （拉丁）与正体 face（CJK）：前者已由字体选择换过 font_id，不能再剪；
+        // 后者仍要合成。下面的图集键与 `ensure_glyph` 的 shear 都用逐字形值，
+        // 否则会取到另一份位图（或两份位图内容相同）。
+        let source_has_italic = self.source.has_italic_face();
+        // G09：描边宽度按 tier/display 比换算到 SDF 基准像素。
+        let stroke_half_px = match style.text_stroke {
+            Some(stroke) => {
+                super::text_stroke::width_in_base_px(stroke.width, px as f32, display_px) * 0.5
+            }
+            None => 0.0,
+        };
+        // #2.2：大字号 LCD 退化灰度，单元 48px 仍可用。
+        let lcd = effective_lcd(display_px, style.lcd);
         // 注意：图集键用的是每个字形自带的 `font_id`，支持多字体/回退场景。
 
         // 归一化用图集**实际**的边长，而不是全局 `ATLAS_SIZE`。
@@ -716,6 +1489,11 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
         // 常量的话，一旦图集边长与常量不同，所有 uv 会整体偏移一个比例 —— 而那是
         // "字形出现在错误的位置/大小"，看起来像打包 bug。
         let inv = 1.0 / self.atlas.size() as f32;
+
+        // Skia 覆盖率遮罩按**显示字号 + 2 bit 相位**栅格化：从 128px SDF 档缩到
+        // 15px 会把细笔画平均成灰；而只按整数位置栅格化又会在小数落点上被 GPU
+        // 双线性抹糊。两种都做了，绘制端再把字形吸附到整数设备位置。
+        let mut skia_flags: Vec<bool> = Vec::new();
 
         // ---- 第一趟：把字形全部放进去。----
         //
@@ -729,9 +1507,37 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
         // 那条"静止后连锁淘汰"的坑就回来了。
         for line in &shaped.lines {
             for g in &line.glyphs {
+                // FIX 4：每个字形各自算剪切与图集键，混排里真斜体与正体不再互相污染。
+                let shear = shear_for_glyph(source_has_italic, g.font_id, style);
+                let italic_key = if shear != 0.0 { ITALIC_FLAG } else { 0 };
                 // COLR 字形在 `rasterize` 里已把整张 paint graph 合成进**基字形**的
                 // RGBA 图集条目，这里只需入基字形；不再按层展开。
-                ensure_glyph(&mut self.atlas, &mut self.source, g.font_id, g.glyph_id, px);
+                let key_px =
+                    bold_atlas_px(px, display_px, self.source.is_cjk(g.font_id, g.glyph_id))
+                        | italic_key;
+                let skia_px = skia_atlas_px(
+                    display_px,
+                    g.offset.x,
+                    self.source.is_cjk(g.font_id, g.glyph_id),
+                );
+                // 合成斜体必须走 SDF + shear 路径：Skia 的 5/6/5 位图没有
+                // 可重采样的有符号距离场，强行送进去只会得到彩边。
+                let skia_done = shear == 0.0
+                    && self.skia.as_ref().is_some_and(|p| {
+                        ensure_skia_glyph(p, &mut self.atlas, g.font_id, g.glyph_id, skia_px)
+                    });
+                skia_flags.push(skia_done);
+                if !skia_done {
+                    ensure_glyph(
+                        &mut self.atlas,
+                        &mut self.source,
+                        g.font_id,
+                        g.glyph_id,
+                        key_px,
+                        shear,
+                        stroke_half_px,
+                    );
+                }
             }
         }
 
@@ -746,10 +1552,22 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
         // 第二趟就该纯读。任何"顺便插一下"的行为都会让"这一趟不改变图集"的前提
         // 失效，而那条前提正是两趟写法成立的原因。
         let mut quads = Vec::new();
+        let mut skia_iter = skia_flags.into_iter();
         for line in &shaped.lines {
             let baseline_y = origin.y + line.baseline.y;
             for g in &line.glyphs {
-                let baseline_x = origin.x + g.offset.x;
+                // 与第一趟**同一个**逐字形决策：这里读图集时键必须完全一致。
+                let italic_key = if shear_for_glyph(source_has_italic, g.font_id, style) != 0.0 {
+                    ITALIC_FLAG
+                } else {
+                    0
+                };
+                // Skia 相位遮罩画在整数设备位置；非 Skia 字形保留浮点落点。
+                let baseline_x = if self.skia.is_some() {
+                    origin.x + g.offset.x.floor()
+                } else {
+                    origin.x + g.offset.x
+                };
                 // 一个字形可能是彩色字形（COLR），那时它展开成多层 quad；
                 // 每层就是一个普通 glyph id + 调色板颜色。
                 let mut emit = |gid: u32,
@@ -757,7 +1575,14 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                                 color_glyph: bool,
                                 colr_transform: Option<[f32; 6]>,
                                 colr_clip: Option<Rect>| {
-                    let Some(entry) = self.atlas.get(g.font_id, gid, px) else {
+                    let is_skia = skia_iter.next().unwrap_or(false);
+                    let key_px = if is_skia {
+                        skia_atlas_px(display_px, g.offset.x, self.source.is_cjk(g.font_id, gid))
+                    } else {
+                        bold_atlas_px(px, display_px, self.source.is_cjk(g.font_id, gid))
+                            | italic_key
+                    };
+                    let Some(entry) = self.atlas.get(g.font_id, gid, key_px) else {
                         // 淘汰掉了：多半是图集装不下这一帧的整个字符集。跳过而不是
                         // 整段放弃 —— 部分文本可见远好于整段消失。
                         return;
@@ -797,6 +1622,46 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                     // `w` 是 smoothstep 在 SDF 值域上的过渡半宽：
                     // d_screen = (s - 0.5) · 2·spread·scale，令 d_screen = ±AA_BAND 即得。
                     let w = crate::render::quad::AA_BAND / (2.0 * entry.spread * scale);
+
+                    // G09：描边 quad 必须在正文**之前**发射（同一图集、同一个
+                    // MSDF 采样模式 2，仅 uv 指向环、颜色取描边色、dst 略外扩）。
+                    // 这样描边在正文下层，正文仍然完整盖在环的内半边之上。
+                    if stroke_half_px > 0.0 && !entry.is_bitmap && !is_skia {
+                        if let (Some(stroke), Some(ring)) = (
+                            style.text_stroke,
+                            self.atlas.get(g.font_id, gid, key_px | STROKE_FLAG),
+                        ) {
+                            let ring_uv = UvRect::new(
+                                (ring.uv.x - pad) * inv,
+                                (ring.uv.y - pad) * inv,
+                                (ring.size.width + 2.0 * pad) * inv,
+                                (ring.size.height + 2.0 * pad) * inv,
+                            );
+                            let grow = stroke.width * 0.5;
+                            quads.push(GlyphQuad {
+                                uv: ring_uv,
+                                dst: Rect::new(
+                                    baseline_x + (ring.offset.x - pad) * scale - grow,
+                                    baseline_y + (ring.offset.y - pad) * scale - grow,
+                                    (ring.size.width + 2.0 * pad) * scale + 2.0 * grow,
+                                    (ring.size.height + 2.0 * pad) * scale + 2.0 * grow,
+                                ),
+                                color_glyph: false,
+                                // 复用 mode 2；环的过渡带略宽于正文，得到软硬
+                                // 适中的描边边缘而不引入新 shader 分支。
+                                mask: GlyphMask::Msdf {
+                                    w: w.max(0.15),
+                                    embolden: 0.0,
+                                },
+                                rotation: g.rotation,
+                                color: Some(stroke.color),
+                                transform: None,
+                                clip: None,
+                                kind: crate::render::quad::kind::GLYPH,
+                            });
+                        }
+                    }
+
                     quads.push(GlyphQuad {
                         uv,
                         // offset 是**屏幕方向**（y 向下）相对基线原点的偏移，基线之上为负。
@@ -813,8 +1678,13 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                         // LCD 只是 MSDF 上的另一种采样方式，不另存一套位图。
                         mask: if entry.is_bitmap {
                             GlyphMask::ColorRgba
+                        } else if is_skia {
+                            // Skia 遮罩是真正的 5/6/5 **最终覆盖率**：FIR 字节经
+                            // CPU 侧 correcting LUT 后打包（Mask::Lcd16 铺进 RGBA8），
+                            // 由选择器送到 shader mode 7 做纯整数 LCD blit。
+                            GlyphMask::SkiaLcd16
                         } else {
-                            match style.lcd {
+                            match lcd {
                                 Some(order) => GlyphMask::LcdMsdf {
                                     w,
                                     embolden: effective_embolden(style, g.embolden, display_px),
@@ -847,6 +1717,60 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
             }
         }
 
+        // Skia 路径：字形四边形先过 `text_cache::QuadBatch`（O35/O44/O58），
+        // 每个 quad 带上 Skia mask mode 与 bulk-use token 的世代；几何由 batch
+        // 回写，其余字段（COLR 变换/裁剪/颜色）不变。
+        if let Some(pipeline) = self.skia.as_ref() {
+            let original = std::mem::take(&mut quads);
+            let generation = pipeline.bulk.borrow().use_token();
+            let mut batch = super::text_cache::QuadBatch::with_capacity(original.len());
+            for q in &original {
+                batch.push(CacheQuad {
+                    x0: q.dst.x,
+                    y0: q.dst.y,
+                    x1: q.dst.x + q.dst.width,
+                    y1: q.dst.y + q.dst.height,
+                    u0: q.uv.x,
+                    v0: q.uv.y,
+                    u1: q.uv.x + q.uv.width,
+                    v1: q.uv.y + q.uv.height,
+                    color: 0,
+                    mask_mode: match q.mask {
+                        GlyphMask::Coverage => super::gpu_oracle::MaskMode::Coverage.code(),
+                        GlyphMask::Sdf { .. } => super::gpu_oracle::MaskMode::Sdf.code(),
+                        GlyphMask::Msdf { .. } => super::gpu_oracle::MaskMode::Msdf.code(),
+                        // SKIA_LCD16 哨兵（w = -1.0）必须显式落到 LcdRgb 码，
+                        // 否则会被下面的普通 LcdMsdf(Rgb) 分支吞掉。
+                        GlyphMask::LcdMsdf { w, .. } if w < 0.0 => {
+                            super::gpu_oracle::MaskMode::LcdRgb.code()
+                        }
+                        GlyphMask::LcdMsdf {
+                            order: crate::paint::LcdOrder::Rgb,
+                            ..
+                        } => super::gpu_oracle::MaskMode::LcdRgb.code(),
+                        GlyphMask::LcdMsdf {
+                            order: crate::paint::LcdOrder::Bgr,
+                            ..
+                        } => super::gpu_oracle::MaskMode::LcdBgr.code(),
+                        GlyphMask::ColorRgba => super::gpu_oracle::MaskMode::ColorRgba.code(),
+                    },
+                    atlas_generation: generation,
+                    atlas_size: (self.atlas.size(), self.atlas.size()),
+                });
+            }
+            quads = original
+                .into_iter()
+                .zip(batch.as_slice())
+                .map(|(mut q, b)| {
+                    if q.mask == GlyphMask::Coverage || q.mask.is_skia_lcd16() {
+                        q.uv = UvRect::new(b.u0, b.v0, b.u1 - b.u0, b.v1 - b.v0);
+                        q.dst = Rect::new(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+                    }
+                    q
+                })
+                .collect();
+        }
+
         // ---- 文字阴影：复制字形 quad、偏移 + 独立颜色，插在正文之前。----
         //
         // 模糊不额外做高斯卷积：SDF 的 smoothstep 过渡带本身就是"软边"，加宽
@@ -877,6 +1801,10 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                                 w: w + extra,
                                 embolden,
                             },
+                            // SKIA_LCD16（w = -1.0）没有 smoothstep 过渡带，
+                            // 不参与模糊扩宽；上面 q.mask.w() 已返回 0，extra
+                            // 必为 0，这里显式兜底，防止升级成一等变体后漏匹配。
+                            GlyphMask::LcdMsdf { w, .. } if w < 0.0 => q.mask,
                             GlyphMask::LcdMsdf { w, embolden, order } => GlyphMask::LcdMsdf {
                                 w: w + extra,
                                 embolden,
@@ -966,7 +1894,12 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                     if style.decoration_mode == TextDecorationMode::Gaps {
                         let mut gaps = Vec::new();
                         for g in &line.glyphs {
-                            let Some(entry) = self.atlas.get(g.font_id, g.glyph_id, px) else {
+                            let key_px = bold_atlas_px(
+                                px,
+                                display_px,
+                                self.source.is_cjk(g.font_id, g.glyph_id),
+                            );
+                            let Some(entry) = self.atlas.get(g.font_id, g.glyph_id, key_px) else {
                                 continue;
                             };
                             let sc = display_px / entry.base_px.max(1.0);
@@ -1115,3 +2048,70 @@ impl GlyphSource for VaryingOffset {
 #[cfg(test)]
 #[path = "../../tests/unit/text/stack_tests.rs"]
 mod tests;
+
+/// FIX 4：混排里真斜体 face 与正体 face 必须各自决定要不要合成剪切。
+#[cfg(test)]
+mod per_glyph_italic_tests {
+    use super::*;
+    use crate::text::fontset::{FontMeta, FontSet};
+    use crate::text::{FontStyle, TextEngine, TextRender};
+
+    #[test]
+    fn mixed_cjk_latin_shears_only_the_upright_face() {
+        // 拉丁斜体 face（覆盖 A，不覆盖中）+ 正体 CJK face（覆盖中）。
+        // 与仓库里其他字体测试一致：缺字体时跳过而不是假失败。
+        let (Ok(li), Ok(ci)) = (
+            std::fs::read(r"C:\Windows\Fonts\ariali.ttf"),
+            std::fs::read(r"C:\Windows\Fonts\simhei.ttf"),
+        ) else {
+            return;
+        };
+        let mut set = FontSet::new();
+        set.add(9001, &li, FontMeta::new("ItalicLatin", 400).italic())
+            .unwrap();
+        set.add(9002, &ci, FontMeta::new("CjkUpright", 400))
+            .unwrap();
+        let mut stack = TextStack::new(set);
+        let mut style = TextStyle::default();
+        style.font_style = FontStyle::Italic;
+
+        let shaped = stack.shape("A中", &style, None);
+        let glyphs: Vec<_> = shaped.lines.iter().flat_map(|l| l.glyphs.iter()).collect();
+        assert_eq!(glyphs.len(), 2, "这段文本应当是 A + 中 两个字形");
+        let latin = glyphs.iter().find(|g| g.font_id == 9001).expect("A 应走斜体 face");
+        let cjk = glyphs.iter().find(|g| g.font_id == 9002).expect("中 应走正体 CJK face");
+
+        // 先把需要 &self 的查询做完，再借用 &mut stack 画图。
+        let latin_is_cjk = stack.source.is_cjk(latin.font_id, latin.glyph_id);
+        let cjk_is_cjk = stack.source.is_cjk(cjk.font_id, cjk.glyph_id);
+        let (_, quads) = stack
+            .glyph_quads(&shaped, Point::new(0.0, 0.0), &style)
+            .unwrap();
+        assert_eq!(quads.len(), 2);
+
+        let tier = sdf_tier(shaped.px_size);
+        let base = |is_cjk: bool| bold_atlas_px(tier, shaped.px_size, is_cjk);
+        // 真斜体：只栅格化无 ITALIC_FLAG 的位图（不能再剪切一次）。
+        let plain = base(latin_is_cjk);
+        assert!(
+            stack.atlas.get(latin.font_id, latin.glyph_id, plain).is_some(),
+            "斜体 face 的字形应按原样命中图集"
+        );
+        assert!(
+            stack
+                .atlas
+                .get(latin.font_id, latin.glyph_id, plain | ITALIC_FLAG)
+                .is_none(),
+            "斜体 face 不应再生成合成剪切位图"
+        );
+        // 正体 CJK：栅格化的是带 ITALIC_FLAG 的剪切位图。
+        let plain = base(cjk_is_cjk);
+        assert!(
+            stack
+                .atlas
+                .get(cjk.font_id, cjk.glyph_id, plain | ITALIC_FLAG)
+                .is_some(),
+            "正体 CJK 字形必须合成剪切（图集键带 ITALIC_FLAG）"
+        );
+    }
+}

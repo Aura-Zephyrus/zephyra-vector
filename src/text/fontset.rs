@@ -22,11 +22,14 @@
 //!   断开是正确行为，强行拼接只会得到错误的字形；
 //! - **不解析可变字体轴**：本轮只在离散字体之间选，字重无匹配时用伪粗体合成。
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::ab_glyph_source::AbGlyphSource;
 use super::shape::{bidi_runs, dominant_script, ShapedGlyph, ShapedRun};
-use super::{AtlasRaster, FontMetrics, GlyphSource, TextStack, TextStyle};
+use super::{AtlasRaster, FontMetrics, FontStyle, GlyphSource, TextStack, TextStyle};
 
 /// 一份字体的选择元数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +40,32 @@ pub struct FontMeta {
     pub weight: u16,
     /// 是否斜体。
     pub italic: bool,
+}
+
+/// 从字体字节判断它是否是斜体 / 倾斜 face。
+///
+/// 先读 OS/2 `fsSelection`（bit0=Italic，v4+ bit9=Oblique，ttf-parser 的
+/// `Style` 已封装这两位）；某些字体 OS/2 缺失或写错，再用 name 表 ID 2/4/6
+/// 里的 `Italic`/`Oblique` 字样兜底。两者都没有才是正体。
+fn italic_from_bytes(bytes: &[u8]) -> bool {
+    let Ok(face) = rustybuzz::ttf_parser::Face::parse(bytes, 0) else {
+        return false;
+    };
+    if !matches!(
+        face.tables().os2.map(|o| o.style()),
+        None | Some(rustybuzz::ttf_parser::Style::Normal)
+    ) {
+        return true;
+    }
+    face.names().into_iter().any(|n| {
+        if !matches!(n.name_id, 2 | 4 | 6) {
+            return false;
+        }
+        n.to_string().is_some_and(|s| {
+            let s = s.to_ascii_lowercase();
+            s.contains("italic") || s.contains("oblique")
+        })
+    })
 }
 
 impl FontMeta {
@@ -58,6 +87,31 @@ impl FontMeta {
 struct FontSlot {
     meta: FontMeta,
     source: AbGlyphSource,
+}
+
+/// `font_id → 该 face 是否真斜体` 的查询表。
+///
+/// `GlyphSource`  trait 只有全局的 `has_italic_face()`，但回退链里可能同时存在
+/// 真斜体 face（拉丁）与正体 face（CJK）；`TextStack::glyph_quads` 必须**逐字形**
+/// 决定是否合成剪切。图集键本来就按 `font_id` 唯一标识一份字体，所以这里按同一个
+/// id 登记元数据；`stack.rs` 只在 `has_italic_face()` 为真时查它，单字体替身
+/// （没有 face 元数据）的行为完全不变。
+static ITALIC_BY_FONT: OnceLock<Mutex<HashMap<u32, bool>>> = OnceLock::new();
+
+fn italic_map() -> &'static Mutex<HashMap<u32, bool>> {
+    ITALIC_BY_FONT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 登记一份字体的斜体属性（加入回退链时调用）。
+fn register_face_italic(font_id: u32, italic: bool) {
+    if let Ok(mut map) = italic_map().lock() {
+        map.insert(font_id, italic);
+    }
+}
+
+/// 给定 `font_id` 对应的 face 是否真斜体；未登记时返回 `None`（调用方保留旧行为）。
+pub(crate) fn face_is_italic(font_id: u32) -> Option<bool> {
+    italic_map().lock().ok()?.get(&font_id).copied()
 }
 
 /// 一组按加入顺序排列的字体（第一份是默认）。
@@ -89,10 +143,15 @@ impl FontSet {
         }
         let source = AbGlyphSource::from_bytes(font_id, bytes)?;
         let weight = source.weight_class();
-        self.fonts.push(FontSlot {
-            meta: FontMeta::new(family, weight),
-            source,
-        });
+        let mut meta = FontMeta::new(family, weight);
+        // 斜体不能只靠调用方手工标：系统字体文件名里往往没有 Italic 字样，
+        // 但 OS/2 fsSelection / name 表里有。漏标会让 G03 在同一台机器上
+        // 有时选真斜体、有时退回合成剪切。
+        if italic_from_bytes(bytes) {
+            meta = meta.italic();
+        }
+        register_face_italic(font_id, meta.italic);
+        self.fonts.push(FontSlot { meta, source });
         Ok(self)
     }
 
@@ -102,6 +161,7 @@ impl FontSet {
             return Err(format!("重复的 font_id {font_id}"));
         }
         let source = AbGlyphSource::from_bytes(font_id, bytes)?;
+        register_face_italic(font_id, meta.italic);
         self.fonts.push(FontSlot { meta, source });
         Ok(self)
     }
@@ -153,8 +213,21 @@ impl FontSet {
                 None => {}
             }
             score -= (slot.meta.weight as i32 - style.weight as i32).abs() * 4;
-            if slot.meta.italic {
-                score -= 1;
+            // G03：斜体/倾斜需要真的选到斜体 face；正体则轻微避开斜体。
+            // 没有斜体 face 时不会凭空加分，TextStack 会走合成剪切兜底。
+            match style.font_style {
+                FontStyle::Normal => {
+                    if slot.meta.italic {
+                        score -= 1;
+                    }
+                }
+                FontStyle::Italic | FontStyle::Oblique => {
+                    if slot.meta.italic {
+                        score += 2_000;
+                    } else {
+                        score -= 500;
+                    }
+                }
             }
             // 同分时靠前的候选胜出，使结果稳定。
             score -= i as i32;
@@ -259,6 +332,25 @@ impl GlyphSource for FontSet {
         for slot in &mut self.fonts {
             slot.source.set_variations(variations);
         }
+    }
+
+    fn set_synthetic_bold(&mut self, display_px: f32) {
+        // 宿主（zephyra-fx）默认用 FontSet 而不是单字体 TextStack，所以合成粗体
+        // 必须在这里转给每一份底层来源，否则 15px CJK 完全走不到那条路径。
+        for slot in &mut self.fonts {
+            slot.source.set_synthetic_bold(display_px);
+        }
+    }
+
+    fn has_italic_face(&self) -> bool {
+        self.fonts.iter().any(|s| s.meta.italic)
+    }
+
+    fn is_cjk(&self, font_id: u32, glyph_id: u32) -> bool {
+        self.fonts
+            .iter()
+            .find(|s| s.source.font_id() == font_id)
+            .is_some_and(|s| s.source.is_cjk(font_id, glyph_id))
     }
 
     fn color_layers_in(&self, font_id: u32, glyph_id: u32) -> Option<Vec<super::ColorLayer>> {

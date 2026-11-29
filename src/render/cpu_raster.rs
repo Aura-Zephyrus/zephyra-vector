@@ -49,6 +49,83 @@ use crate::render::quad::{self, kind, Vertex};
 /// 与 shader 里的 `TEXT_CONTRAST` 一致（Skia `SK_GAMMA_CONTRAST` 默认值）。
 const TEXT_CONTRAST: f32 = 0.5;
 
+/// WGSL `10_shade.wgsl.part:2-7` / HLSL `srgb_to_linear` 的 CPU 镜像。
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WGSL `linear_to_srgb` 的 CPU 镜像。
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// WGSL `apply_text_contrast(a, src)`（`:14-17`）的逐项镜像。
+///
+/// ⚠ 曾经 CPU 写死 `TEXT_CONTRAST = 0.5` 作为系数，只在 `src == 0`（黑字）时
+/// 与 GPU 一致。GPU 现在把系数乘上 `srgb_to_linear(1 - src)`（按**前景色**反解
+/// 的背景线性亮度）；这里必须拿同一个 `src` 才能逐像素可比。`blend()` 本身拿
+/// 不到这个量，所以由 `quad()` 在混合前算好。
+fn apply_text_contrast(a: f32, src: f32) -> f32 {
+    let c = TEXT_CONTRAST * srgb_to_linear((1.0 - src).clamp(0.0, 1.0));
+    a + (1.0 - a) * c * a
+}
+
+/// HLSL `shade.hlsli:80-99` / WGSL `skia_correcting_lut` 的 CPU 镜像（mode 6）。
+///
+/// Skia 的 correcting LUT 按文字色的 8-bit BT.709 亮度桶（3 bit）选一张表；
+/// CPU scaler 已把相位 + 栅格化烘进 A8 覆盖率，这里只再做这一道 LUT。
+fn skia_correcting_lut(a: f32, src_rgb: [f32; 3]) -> f32 {
+    let b = src_rgb.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5).floor());
+    let lum8 = ((b[0] * 54.0 + b[1] * 183.0 + b[2] * 19.0) / 256.0).floor();
+    let bucket = (lum8 / 32.0).floor();
+    let src = (bucket * 32.0) / 255.0;
+    let dst = 1.0 - src;
+    let lin_src = srgb_to_linear(src);
+    let lin_dst = srgb_to_linear(dst);
+    let srca = a + (1.0 - a) * (0.5 * lin_dst) * a;
+    let lin_out = lin_src * srca + (1.0 - srca) * lin_dst;
+    let encoded = linear_to_srgb(lin_out);
+    let mut corrected = ((encoded - dst) / (src - dst)).clamp(0.0, 1.0);
+    // crbug 141425：中灰附近撤销不连续分支。
+    if (src - dst).abs() < 1.0 / 256.0 {
+        corrected = (255.0 * srca + 0.5).floor() / 255.0;
+    }
+    corrected
+}
+
+/// UNORM8 → 整数字节（`floor(x*255+0.5)`），Skia 整数 blit 的第一步。
+fn skia_unorm8_to_byte(v: f32) -> i32 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as i32
+}
+
+/// `SkBlitter_ARGB32.cpp:41-46`：`dst + ((src-dst)*scale >> 5)`。
+fn skia_blend_32(src: i32, dst: i32, scale: i32) -> i32 {
+    dst + (((src - dst) * scale) as f32 / 32.0).floor() as i32
+}
+
+/// `SkBlitter_ARGB32.cpp:57-69`：5/6/5 覆盖率 → 0..32 → 乘 srcA256 → `>> 8`。
+fn skia_lcd16_scales(c565: [f32; 3], src_a8: i32) -> [i32; 3] {
+    let upscale = |v: i32| v + (v >> 4); // skia_upscale_31_to_32
+    let r5 = (c565[0].clamp(0.0, 1.0) * 31.0 + 0.5).floor() as i32;
+    let g6 = (c565[1].clamp(0.0, 1.0) * 63.0 + 0.5).floor() as i32;
+    let b5 = (c565[2].clamp(0.0, 1.0) * 31.0 + 0.5).floor() as i32;
+    let up = [upscale(r5), upscale(g6 >> 1), upscale(b5)];
+    let src_a256 = src_a8 + (src_a8 >> 7); // SkAlpha255To256
+    [
+        (up[0] * src_a256) >> 8,
+        (up[1] * src_a256) >> 8,
+        (up[2] * src_a256) >> 8,
+    ]
+}
+
 /// Skia `pack4xHToMask` 的 12-tap 高斯 FIR（除以 256）。
 const FIR_R: [f32; 12] = [3., 11., 28., 51., 64., 57., 36., 16., 5., 1., 0., 0.];
 const FIR_G: [f32; 12] = [0., 2., 8., 22., 43., 61., 61., 43., 22., 8., 2., 0.];
@@ -291,6 +368,24 @@ impl CpuCanvas {
                 let half_size = a.half_size;
                 // `color` / `kind` 是逐四边形恒定的，取第一个顶点即可。
                 let mut color = a.color;
+                // GPU 从**预乘**顶点色反解出非预乘前景色，再取 BT.709 亮度当
+                // `apply_text_contrast` 的 `src`（HLSL :351-352 / WGSL :169-170）。
+                // 必须在下面彩色位图分支覆盖 `color` 之前取，否则亮度会变成纹素色。
+                let src_rgb = [
+                    a.color[0] / a.color[3].max(1e-4),
+                    a.color[1] / a.color[3].max(1e-4),
+                    a.color[2] / a.color[3].max(1e-4),
+                ];
+                let src_lum = src_rgb[0] * 0.2126 + src_rgb[1] * 0.7152 + src_rgb[2] * 0.0722;
+                // SKIA_A8(6) / SKIA_LCD16(7) 的覆盖率已由 scaler 的 correcting LUT
+                // 处理过，末尾不能再跑 mode 0 的 contrast/gamma（GPU 的同名标志）。
+                let mut skip_text_correction = false;
+                // 设备像素网格相位（阶段 1）：CPU 片元中心 (px+0.5, py+0.5) 等价于
+                // GPU 的 SV_Position；同一公式 `floor(clip.x) - clip.x`，不需要新的
+                // 顶点字段。duv_dx 是一个屏幕像素的 UV 步长，两个方言共用。
+                let clip_x = px as f32 + 0.5;
+                let sample_bias_px = clip_x.floor() - clip_x;
+                let duv_dx = (chunk[2].uv[0] - a.uv[0]) / w.max(1.0);
                 let mut coverage = match a.kind {
                     k if (k - kind::GLYPH).abs() < 0.01 => {
                         // `shape` 在字形分支里是采样模式码（矩形分支仍当角形状参数）。
@@ -304,17 +399,30 @@ impl CpuCanvas {
                             let s = atlas.map(|at| at.sample_sdf(uv)).unwrap_or(0.0);
                             smoothstep(0.5 - half, 0.5 + half, s)
                         } else if mode < 2.5 {
-                            let [r, g, b] = atlas.map(|at| at.sample_msdf(uv)).unwrap_or([0.0; 3]);
-                            smoothstep(0.5 - half - emb, 0.5 + half - emb, median3(r, g, b))
+                            // 灰度 MSDF：4x 设备像素网格子样本均值，与 GPU mode 2
+                            // 的 `msdf_coverage_4x` 逐项镜像（等权、零交叉不变）。
+                            let mut c = 0.0f32;
+                            for k in 0..4 {
+                                let off = sample_bias_px + (k as f32 + 0.5) * 0.25;
+                                let u = [uv[0] + off * duv_dx, uv[1]];
+                                let [r, g, b] =
+                                    atlas.map(|at| at.sample_msdf(u)).unwrap_or([0.0; 3]);
+                                c += smoothstep(
+                                    0.5 - half - emb,
+                                    0.5 + half - emb,
+                                    median3(r, g, b),
+                                );
+                            }
+                            c * 0.25
                         } else if mode < 4.5 {
-                            // LCD：与 GPU 同一套 Skia 12-tap FIR。CPU 参考路径
+                            // LCD：与 GPU 同一套 Skia 12-tap FIR，三个子像素中心
+                            // 经 sample_bias_px 一并落到设备像素网格。CPU 参考路径
                             // 没有逐通道 alpha，三通道覆盖率按感知权重折成标量。
-                            let duv = (chunk[2].uv[0] - a.uv[0]) / w.max(1.0);
                             let dir = if mode < 3.5 { 1.0 } else { -1.0 };
                             let (mut cr, mut cg, mut cb) = (0.0f32, 0.0f32, 0.0f32);
                             for k in 0..12 {
-                                let off = (k as f32 - 5.5) * 0.25;
-                                let u = [uv[0] + off * duv * dir, uv[1]];
+                                let off = sample_bias_px + dir * (k as f32 - 5.5) * 0.25;
+                                let u = [uv[0] + off * duv_dx, uv[1]];
                                 let [r, g, b] =
                                     atlas.map(|at| at.sample_msdf(u)).unwrap_or([0.0; 3]);
                                 let c = smoothstep(
@@ -327,13 +435,75 @@ impl CpuCanvas {
                                 cb += FIR_B[k] / 256.0 * c;
                             }
                             cr.min(1.0) * 0.30 + cg.min(1.0) * 0.59 + cb.min(1.0) * 0.11
-                        } else {
+                        } else if mode < 5.5 {
                             // CBDT / 精确合成后的 COLR：图集里是直出 RGBA，
                             // 颜色来自纹素（不是文字色），alpha 即覆盖率。
                             let [r, g, b, a] =
                                 atlas.map(|at| at.sample_rgba(uv)).unwrap_or([0.0; 4]);
                             color = [r, g, b, 1.0];
                             a
+                        } else if mode < 6.5 {
+                            // SKIA_A8(6)：图集 alpha 是 scaler 的最终覆盖率字节。
+                            // GPU 在这里只做一次 Skia correcting LUT（shade.hlsli:416-421
+                            // / 10_shade.wgsl.part:219-222），**不能**落进下面的
+                            // 「atlas byte = final color」catch-all，也不能再走末尾
+                            // 的 contrast/gamma 二次校正。
+                            skip_text_correction = true;
+                            skia_correcting_lut(
+                                atlas.map(|at| at.sample_alpha(uv)).unwrap_or(0.0),
+                                src_rgb,
+                            )
+                        } else {
+                            // SKIA_LCD16(7)：图集 RGB 是 LUT 后的 5/6/5 子像素
+                            // 覆盖率，GPU（shade.hlsli:422-453 / 10_shade.wgsl.part:223-240）
+                            // 用 Skia 整数 blit 逐通道算出最终色，alpha=1 原样写入。
+                            // 本参考光栅有自己的目标缓冲，直接拿当前像素当 dst 做
+                            // 同一套整数运算；画布存线性字节，Skia 在编码字节空间
+                            // 混色，所以进出各做一次 sRGB 传递。
+                            skip_text_correction = true;
+                            let c565 = atlas.map(|at| at.sample_rgba(uv)).unwrap_or([0.0; 4]);
+                            let src_a8 = skia_unorm8_to_byte(a.color[3]);
+                            let scales = skia_lcd16_scales([c565[0], c565[1], c565[2]], src_a8);
+                            if scales == [0, 0, 0] {
+                                // GPU `discard`：保留目标像素。
+                                continue;
+                            }
+                            let src8 = src_rgb.map(skia_unorm8_to_byte);
+                            let i = (py as u32 * self.width + px as u32) as usize * 4;
+                            let dst8 = [
+                                skia_unorm8_to_byte(linear_to_srgb(self.pixels[i] as f32 / 255.0)),
+                                skia_unorm8_to_byte(linear_to_srgb(
+                                    self.pixels[i + 1] as f32 / 255.0,
+                                )),
+                                skia_unorm8_to_byte(linear_to_srgb(
+                                    self.pixels[i + 2] as f32 / 255.0,
+                                )),
+                                skia_unorm8_to_byte(linear_to_srgb(
+                                    self.pixels[i + 3] as f32 / 255.0,
+                                )),
+                            ];
+                            // alpha 的 min/max 只影响最终 alpha；不透明文字表面
+                            // 固定功能 SrcOver 用 src.a=1 原样写 RGB，这里等价地
+                            // 让 blend 以 coverage=1 写入（见下方）。
+                            let src_a256 = src_a8 + (src_a8 >> 7);
+                            let _mask_a = if src_a256 - 1 < dst8[3] {
+                                *scales.iter().min().unwrap_or(&0)
+                            } else {
+                                *scales.iter().max().unwrap_or(&0)
+                            };
+                            let final_rgb = [
+                                skia_blend_32(src8[0], dst8[0], scales[0]),
+                                skia_blend_32(src8[1], dst8[1], scales[1]),
+                                skia_blend_32(src8[2], dst8[2], scales[2]),
+                            ];
+                            // 写回线性字节，`blend(..., coverage=1)` 会原样落盘。
+                            color = [
+                                srgb_to_linear(final_rgb[0] as f32 / 255.0),
+                                srgb_to_linear(final_rgb[1] as f32 / 255.0),
+                                srgb_to_linear(final_rgb[2] as f32 / 255.0),
+                                1.0,
+                            ];
+                            1.0
                         }
                     }
                     // 图像：**只画形状，不采样纹理。**
@@ -358,9 +528,15 @@ impl CpuCanvas {
                     }
                     _ => sdf_coverage(local, half_size, a.corner, a.shape),
                 };
-                // 与 shader 一致：Skia 式覆盖率对比度预扭曲（默认 0.5）。
-                // CPU 参考光栅必须与 GPU 逐像素可比，尤其小字边缘的浓淡。
-                coverage = coverage + (1.0 - coverage) * TEXT_CONTRAST * coverage;
+                // 与 shader 一致：Skia 式覆盖率对比度预扭曲。
+                // ⚠ 系数不是写死的 0.5：GPU（10_shade.wgsl.part:14-17）把它乘上
+                // `srgb_to_linear(1 - src)`，src 是上面反解出的**前景色**亮度。
+                // 只有黑字（src=0）时两者才重合；白字（src=1）GPU 根本不加对比。
+                // mode 6/7 已在各自分支里做完校正，末尾不能再跑一次（与 GPU 的
+                // `skip_text_correction` 一致）。
+                if !skip_text_correction {
+                    coverage = apply_text_contrast(coverage, src_lum);
+                }
                 self.blend(px, py, color, coverage);
             }
         }
@@ -654,3 +830,114 @@ pub fn draw_batch(canvas: &mut CpuCanvas, batch: &quad::QuadBatch, atlas: Option
 #[cfg(test)]
 #[path = "../../tests/unit/render/cpu_raster_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/render/phase1_device_phase_tests.rs"]
+mod phase1_device_phase_tests;
+
+/// CPU 参考光栅与 GPU 字形着色器的公式对等门禁（只动 CPU 侧，不改 WGSL/HLSL）。
+#[cfg(test)]
+mod contrast_and_skia_tests {
+    use super::*;
+
+    /// 从 `10_shade.wgsl.part:14-17` 独立转写的 GPU 公式（同一输入、同一结果）。
+    fn gpu_apply_text_contrast(a: f32, src: f32) -> f32 {
+        let one_minus = (1.0 - src).clamp(0.0, 1.0);
+        let lin = if one_minus <= 0.04045 {
+            one_minus / 12.92
+        } else {
+            ((one_minus + 0.055) / 1.055).powf(2.4)
+        };
+        a + (1.0 - a) * (0.5 * lin) * a
+    }
+
+    #[test]
+    fn cpu_contrast_mirrors_gpu_and_coincides_on_black() {
+        for src in [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            for a in [0.0, 0.125, 0.25, 0.5, 0.875, 1.0] {
+                let cpu = apply_text_contrast(a, src);
+                let gpu = gpu_apply_text_contrast(a, src);
+                assert!(
+                    (cpu - gpu).abs() < 1e-6,
+                    "a={a}, src={src}: CPU {cpu} != GPU {gpu}"
+                );
+            }
+        }
+        // 黑字：旧固定 0.5 与新公式必须逐位一致（回归基线）。
+        for a in [0.1, 0.25, 0.5, 0.75, 1.0] {
+            let old = a + (1.0 - a) * 0.5 * a;
+            assert_eq!(apply_text_contrast(a, 0.0), old);
+            assert_eq!(gpu_apply_text_contrast(a, 0.0), old);
+        }
+        // 白字：GPU 不加对比；旧公式会凭空加深，两条必须分开。
+        assert!((apply_text_contrast(0.5, 1.0) - 0.5).abs() < 1e-6);
+        assert!(apply_text_contrast(0.5, 0.0) > 0.6);
+    }
+
+    fn solid_atlas(size: u32, px: [u8; 4]) -> AtlasBitmap {
+        let mut pixels = vec![0u8; (size * size) as usize * 4];
+        for p in pixels.chunks_exact_mut(4) {
+            p.copy_from_slice(&px);
+        }
+        AtlasBitmap { pixels, size }
+    }
+
+    fn glyph_quad(mode: f32, color: [f32; 4]) -> [Vertex; 4] {
+        Vertex::quad(
+            crate::core::Rect::new(0.0, 0.0, 8.0, 8.0),
+            (8.0, 8.0),
+            color,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [1.0, 1.0],
+            quad::kind::GLYPH,
+            mode,
+        )
+    }
+
+    #[test]
+    fn skia_a8_uses_lut_coverage_not_atlas_colour() {
+        // 固定图集字节：RGB(200) 当颜色、alpha(64) 当覆盖率是旧 catch-all 的行为。
+        let atlas = solid_atlas(8, [128, 200, 90, 64]);
+        let q = glyph_quad(quad::SKIA_A8_MODE, [1.0, 1.0, 1.0, 1.0]);
+        let mut canvas = CpuCanvas::new(8, 8, [0.0, 0.0, 0.0, 1.0]);
+        canvas.quad(&q, Some(&atlas));
+
+        let got = canvas.pixels[(4 * 8 + 4) * 4];
+        let naive_rgb = 200.0 / 255.0;
+        let naive_cov = apply_text_contrast(64.0 / 255.0, naive_rgb);
+        let naive = (naive_rgb * 255.0 * naive_cov).round() as u8;
+        assert_ne!(
+            got, naive,
+            "mode 6 走了「atlas byte = final color」的 catch-all（实得 {got}，旧路径 {naive}）"
+        );
+        let expected = (skia_correcting_lut(64.0 / 255.0, [1.0, 1.0, 1.0]) * 255.0).round() as u8;
+        assert!(
+            (got as i32 - expected as i32).abs() <= 1,
+            "mode 6 应等于 Skia LUT 覆盖率（白前景），实得 {got}，期望 {expected}"
+        );
+    }
+
+    #[test]
+    fn skia_lcd16_uses_integer_blit_not_atlas_colour() {
+        // RGB 存 5/6/5 覆盖率字节（0.5），alpha 不参与 GPU 的 mode 7。
+        let atlas = solid_atlas(8, [128, 128, 128, 255]);
+        let q = glyph_quad(quad::SKIA_LCD16_MODE, [1.0, 1.0, 1.0, 1.0]);
+        let mut canvas = CpuCanvas::new(8, 8, [0.0, 0.0, 0.0, 1.0]);
+        canvas.quad(&q, Some(&atlas));
+
+        // 画布存线性字节，解码回 sRGB 编码字节再与 Skia 整数结果比对。
+        let got_encoded = (linear_to_srgb(canvas.pixels[(4 * 8 + 4) * 4] as f32 / 255.0) * 255.0)
+            .round() as u8;
+        let scales = skia_lcd16_scales([0.5, 0.5, 0.5], 255);
+        let expected = skia_blend_32(255, 0, scales[0]);
+        assert!(
+            (got_encoded as i32 - expected as i32).abs() <= 1,
+            "mode 7 应走 Skia 整数 blit（实得 {got_encoded}，期望 {expected}）"
+        );
+        assert_ne!(
+            got_encoded, 128,
+            "mode 7 不能把 atlas red 直接当最终色（旧 catch-all）"
+        );
+    }
+}

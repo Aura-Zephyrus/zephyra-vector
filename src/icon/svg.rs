@@ -210,18 +210,27 @@ fn parse_paint_mode(s: &str) -> PaintMode {
 }
 
 /// `#rgb` / `#rgba` / `#rrggbb` / `#rrggbbaa`。
+///
+/// # 必须先逐字符校验
+///
+/// 旧实现用 `hex.len()`（**字节**数）决定 3/6/8 位，再用 `&hex[i..i+n]` 切片。
+/// 对 `fill="#aé"` 这类非 ASCII 输入，`é` 占 2 字节：字节数可能刚好等于 3/6/8，
+/// 而切片下标落在 UTF-8 字符中间 ⇒ **`str` 切片越界 panic**。入口是公开的
+/// `parse_svg(text)`，因此必须先验证每个字符都是 ASCII 十六进制数字，再按
+/// 字符收集 nibble —— 非法输入一律返回 `None`，永不 panic。
 fn parse_hex_color(s: &str) -> Option<[f32; 4]> {
     let hex = s.strip_prefix('#')?;
-    let ch2 = |i: usize| -> Option<u8> { u8::from_str_radix(&hex[i..i + 2], 16).ok() };
-    let (r, g, b, a) = match hex.len() {
-        3 => (
-            u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?,
-            u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?,
-            u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?,
-            255,
-        ),
-        6 => (ch2(0)?, ch2(2)?, ch2(4)?, 255),
-        8 => (ch2(0)?, ch2(2)?, ch2(4)?, ch2(6)?),
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let digit =
+        |i: usize| -> u8 { hex.chars().nth(i).and_then(|c| c.to_digit(16)).unwrap_or(0) as u8 };
+    let pair = |i: usize| -> u8 { digit(i) * 16 + digit(i + 1) };
+    // 3 位：每位扩成两位（digit * 17 == "dd" 的解析值），保持原有数值语义。
+    let (r, g, b, a) = match hex.chars().count() {
+        3 => (digit(0) * 17, digit(1) * 17, digit(2) * 17, 255),
+        6 => (pair(0), pair(2), pair(4), 255),
+        8 => (pair(0), pair(2), pair(4), pair(6)),
         _ => return None,
     };
     Some([
@@ -230,6 +239,62 @@ fn parse_hex_color(s: &str) -> Option<[f32; 4]> {
         b as f32 / 255.0,
         a as f32 / 255.0,
     ])
+}
+
+#[cfg(test)]
+mod hex_color_tests {
+    use super::parse_hex_color;
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn valid_short_long_and_alpha_forms() {
+        let c = parse_hex_color("#f0a").unwrap();
+        assert!(close(c[0], 255.0 / 255.0));
+        assert!(close(c[1], 0.0));
+        assert!(close(c[2], 170.0 / 255.0));
+        assert!(close(c[3], 1.0));
+
+        let c = parse_hex_color("#ff8800").unwrap();
+        assert!(close(c[0], 1.0) && close(c[1], 136.0 / 255.0) && close(c[2], 0.0));
+        assert!(close(c[3], 1.0));
+
+        let c = parse_hex_color("#ff880080").unwrap();
+        assert!(close(c[0], 1.0) && close(c[1], 136.0 / 255.0) && close(c[2], 0.0));
+        assert!(close(c[3], 128.0 / 255.0));
+    }
+
+    #[test]
+    fn non_ascii_hex_does_not_panic_and_returns_none() {
+        // "#aé"：é 占 2 字节，旧实现按字节切片会在字符中间 panic。
+        assert_eq!(parse_hex_color("#aé"), None);
+        // 字节数刚好落在合法的 6 / 8 上，但含非 ASCII 字符。
+        assert_eq!(parse_hex_color("#aéé"), None);
+        assert_eq!(parse_hex_color("#aééé"), None);
+        // 合法 ASCII 长度但含非法字符。
+        assert_eq!(parse_hex_color("#gggggg"), None);
+    }
+
+    #[test]
+    fn wrong_lengths_and_missing_hash_return_none() {
+        assert_eq!(parse_hex_color(""), None);
+        assert_eq!(parse_hex_color("#"), None);
+        assert_eq!(parse_hex_color("#12"), None);
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("ff8800"), None);
+    }
+
+    #[test]
+    fn public_parse_svg_survives_non_ascii_fill() {
+        let text = r##"<svg viewBox="0 0 24 24"><path d="M0 0L1 1" fill="#aé"/></svg>"##;
+        let icon = super::parse_svg(text).unwrap();
+        assert!(
+            matches!(icon.paint.mode, super::PaintMode::CurrentColor),
+            "invalid non-ASCII fill must fall back to currentColor"
+        );
+    }
 }
 
 fn parse_fill_rule(s: &str) -> Option<FillRule> {

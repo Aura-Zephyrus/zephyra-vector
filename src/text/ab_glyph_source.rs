@@ -54,14 +54,15 @@
 //! 跳过 —— **图集全空，屏幕上字完全不出现**。见 `zephyra/src/text/atlas.rs` 里的修正，
 //! 以及 `zephyra/src/text/atlas_tests.rs` 里用假字形来源钉死的契约测试。
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::core::Point;
 use crate::text::color::parse_color_glyph;
-use crate::text::msdf::outline_segments;
+use crate::text::msdf::{outline_contours, outline_segments, segments_from_contours};
 use crate::text::png::decode_png;
 use crate::text::sdf::{SDF_BASE_PX, SDF_PADDING, SDF_SPREAD};
 use crate::text::shape::{bidi_runs, dominant_script, rustybuzz_script, ShapedGlyph, ShapedRun};
+use crate::text::synthetic_bold::{offset_contours, rasterize_contours};
 use crate::text::{AtlasRaster, ColorLayer, FontMetrics, GlyphSource, TextStack, TextStyle};
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, VariableFont};
 use rustybuzz::ttf_parser::Tag;
@@ -103,6 +104,12 @@ pub struct AbGlyphSource {
     /// cmap 覆盖查询缓存：`FontSet::select` 每帧对每字符每字体都要查，
     /// 不能每次都重新 parse 一遍字体表。
     coverage_cache: RefCell<HashMap<char, bool>>,
+    /// 小字号 CJK 的轮廓外扩量（**基准档像素**，不是屏幕像素）。
+    /// 0 = 关闭；由 `TextStack` 按显示字号调用 `set_synthetic_bold` 设置。
+    synthetic_bold_px: f32,
+    /// CJK 字形 id 的反向集合（按需构建），用来把合成粗体限制在中文笔画上，
+    /// 不改变拉丁 / 默认字体的外观。
+    cjk_glyphs: RefCell<Option<HashSet<u32>>>,
 }
 
 impl AbGlyphSource {
@@ -122,6 +129,8 @@ impl AbGlyphSource {
             applied_variations: Vec::new(),
             palette: 0,
             coverage_cache: RefCell::new(HashMap::new()),
+            synthetic_bold_px: 0.0,
+            cjk_glyphs: RefCell::new(None),
         })
     }
 
@@ -137,6 +146,36 @@ impl AbGlyphSource {
     /// 字体支持的可变轴列表（空表示不可变字体）。
     pub fn variation_axes(&self) -> Vec<ab_glyph::VariationAxis> {
         self.font.variations()
+    }
+
+    /// 设置小字号 CJK 轮廓外扩量（**基准档像素**）。0 = 关闭。
+    ///
+    /// 由 `TextStack` 在栅格化前按显示字号调用；只对 CJK 字形生效，拉丁保持原样。
+    pub fn set_synthetic_bold_px(&mut self, px: f32) {
+        self.synthetic_bold_px = px.max(0.0);
+    }
+
+    /// 字形是否属于 CJK 区段。反向集合按需构建一次（约 2.7 万次 cmap 查询），
+    /// 避免把合成粗体误加到拉丁字形上。
+    pub fn is_cjk_glyph(&self, glyph_id: u32) -> bool {
+        if let Some(set) = self.cjk_glyphs.borrow().as_ref() {
+            return set.contains(&glyph_id);
+        }
+        let mut set = HashSet::new();
+        for ch in ('\u{3000}'..='\u{303f}')
+            .chain('\u{3400}'..='\u{4dbf}')
+            .chain('\u{4e00}'..='\u{9fff}')
+            .chain('\u{f900}'..='\u{faff}')
+            .chain('\u{ff00}'..='\u{ffef}')
+        {
+            let id = self.font.glyph_id(ch).0 as u32;
+            if id != 0 {
+                set.insert(id);
+            }
+        }
+        let hit = set.contains(&glyph_id);
+        *self.cjk_glyphs.borrow_mut() = Some(set);
+        hit
     }
 
     /// OS/2 字重类（400 = Regular），供回退链按 family/weight 选字体。
@@ -523,6 +562,8 @@ pub fn from_font_file(path: &str) -> (TextStack<AbGlyphSource>, String) {
                     applied_variations: Vec::new(),
                     palette: 0,
                     coverage_cache: RefCell::new(HashMap::new()),
+                    synthetic_bold_px: 0.0,
+                    cjk_glyphs: RefCell::new(None),
                 }),
                 format!("字体 {path} 解析失败（{e}），已退回无文本模式"),
             ),
@@ -535,6 +576,8 @@ pub fn from_font_file(path: &str) -> (TextStack<AbGlyphSource>, String) {
                 applied_variations: Vec::new(),
                 palette: 0,
                 coverage_cache: RefCell::new(HashMap::new()),
+                synthetic_bold_px: 0.0,
+                cjk_glyphs: RefCell::new(None),
             }),
             format!("字体 {path} 是空文件，已退回无文本模式"),
         ),
@@ -546,6 +589,8 @@ pub fn from_font_file(path: &str) -> (TextStack<AbGlyphSource>, String) {
                 applied_variations: Vec::new(),
                 palette: 0,
                 coverage_cache: RefCell::new(HashMap::new()),
+                synthetic_bold_px: 0.0,
+                cjk_glyphs: RefCell::new(None),
             }),
             format!("读不到字体 {path}（{e}），已退回无文本模式"),
         ),
@@ -596,6 +641,8 @@ pub fn from_system_font() -> (TextStack<AbGlyphSource>, String) {
             applied_variations: Vec::new(),
             palette: 0,
             coverage_cache: RefCell::new(HashMap::new()),
+            synthetic_bold_px: 0.0,
+            cjk_glyphs: RefCell::new(None),
         }),
         format!(
             "未找到可用系统字体（试过 {} 个路径），已退回无文本模式",
@@ -637,6 +684,28 @@ impl GlyphSource for AbGlyphSource {
         self.font
             .as_scaled(scale)
             .h_advance(GlyphId(glyph_id.min(u16::MAX as u32) as u16))
+    }
+
+    fn set_synthetic_bold(&mut self, display_px: f32) {
+        // 15px CJK 的 Edge 等价值来自 wght≈700 的粗实例；静态 MiSans 用轮廓外扩
+        // 近似它。17~24px 用较小的一档补回 embolden 下调后失去的墨量；
+        // 更大字号天然够粗，且拉丁字形完全不走这条路。
+        // 真机截图标定（15px CJK，128 基准档）：d=0 → runMean 2.235；
+        // d=1.8 → 3.080 / 1px 30.0% / mass 0.3114；d=2 → 3.152 / 28.8% / 0.3158；
+        // d=5 → 4.576 且字怀被挤没。真机 Edge(NotoSansSC-VF wght700) 是
+        // 3.094 / 27.9% / 0.2936，所以取 1.8：runMean 差 0.5%，不堆墨。
+        let d = if display_px <= 16.0 {
+            1.8
+        } else if display_px <= super::stack::STEM_DARKEN_MAX_PX {
+            1.0
+        } else {
+            0.0
+        };
+        self.set_synthetic_bold_px(d);
+    }
+
+    fn is_cjk(&self, font_id: u32, glyph_id: u32) -> bool {
+        font_id == self.font_id() && self.is_cjk_glyph(glyph_id)
     }
 
     fn set_palette(&mut self, palette: u16) {
@@ -765,13 +834,34 @@ impl GlyphSource for AbGlyphSource {
         // 轮廓线段（供 MSDF 用）：ttf_parser 的字体单位 → 像素用 px/upem，
         // 这正是 ab_glyph 内部的水平缩放因子；origin 用它的 px_bounds.min 对齐。
         let px_per_unit = px / self.units_per_em();
-        let segments = outline_segments(
-            self.font.as_slice(),
-            id.0,
-            px_per_unit,
-            (bounds.min.x, bounds.min.y),
-            &self.applied_variations,
-        );
+        let (coverage, segments) = if self.synthetic_bold_px > 0.0 && self.is_cjk_glyph(glyph_id) {
+            // 静态 CJK 字体没有 `wght` 轴：从**现有轮廓**派生一份更粗实例。
+            // 覆盖率与 MSDF 线段必须一起换，否则 RGB 中位数与 alpha SDF 会错位。
+            let contours = outline_contours(
+                self.font.as_slice(),
+                id.0,
+                px_per_unit,
+                (bounds.min.x, bounds.min.y),
+                &self.applied_variations,
+            );
+            let bold = offset_contours(&contours, self.synthetic_bold_px);
+            if bold.is_empty() {
+                (coverage, Vec::new())
+            } else {
+                let cov = rasterize_contours(&bold, w, h);
+                let segs = segments_from_contours(&bold);
+                (cov, segs)
+            }
+        } else {
+            let segments = outline_segments(
+                self.font.as_slice(),
+                id.0,
+                px_per_unit,
+                (bounds.min.x, bounds.min.y),
+                &self.applied_variations,
+            );
+            (coverage, segments)
+        };
         let mask = crate::text::msdf::generate(&coverage, w, h, SDF_PADDING, &segments);
 
         Some(AtlasRaster {

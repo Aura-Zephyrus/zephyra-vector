@@ -116,11 +116,14 @@ fn committed_nv12_dxbc_matches_hlsl_sources() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// 文本清晰度调参回归门禁：HLSL 与 WGSL 的 AA 半宽与覆盖率对比度必须保持
-/// 在已实测更锐利的一侧，避免后续改动把小字重新磨成灰晕。
+/// 文本平滑门禁：HLSL 与 WGSL 的 AA 半宽、覆盖率对比度及其 Skia 衰减必须一致，
+/// 并停留在已实测的「平滑过渡带宽 + 笔画宽度与 Edge 同档」那一组值上。
 ///
-/// 2026-11 实测：AA 系数 0.4→0.25 使设置面板文字区域的灰晕率 0.0716→0.0664、
-/// p95 边缘梯度 127→130；对比度 0.5→1.0 再降灰晕到 0.0664。两者都不能回退。
+/// 2026-11 实测：对比度 1.0 原样乘进覆盖率，把 15px CJK 的灰晕压到 10.06%
+/// （Edge ClearType 26.36%）、p95 梯度抬到 0.707（Edge 0.629），1px 硬芯即锯齿。
+/// Skia `SkTMaskGamma_build_correcting_lut` 的 `contrast * linDst` 才是正解：
+/// 白字深底 linDst≈0.01，有效对比度≈0.005，几乎不硬化边缘，于是过渡带保留。
+/// AA 系数 0.25 * fwidth 保持不动（它只决定过渡带几何宽度，不是硬边成因）。
 #[test]
 fn text_sharpness_tuning_is_pinned() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders");
@@ -138,14 +141,29 @@ fn text_sharpness_tuning_is_pinned() {
         "WGSL 的 MSDF AA 半宽系数与 HLSL 不一致（应为 0.25）"
     );
 
-    // 覆盖率对比度：Skia 默认 0.5 之上再补一档，让细笔画的过渡更紧。
+    // 覆盖率对比度：Skia 默认 0.5，且必须乘背景线性亮度（ SkMaskGamma.cpp:92）。
     assert!(
-        hlsl.contains("static const float TEXT_CONTRAST = 1.0f;"),
-        "HLSL 的 TEXT_CONTRAST 被改回 0.5"
+        hlsl.contains("static const float TEXT_CONTRAST = 0.5f;"),
+        "HLSL 的 TEXT_CONTRAST 偏离实测的 0.5"
     );
     assert!(
-        wgsl.contains("const TEXT_CONTRAST: f32 = 1.0;"),
-        "WGSL 的 TEXT_CONTRAST 与 HLSL 不一致"
+        hlsl.contains("float c = TEXT_CONTRAST * lin_dst;"),
+        "HLSL 的对比度缺少 Skia 的 linDst 衰减（硬边成因）"
+    );
+    assert!(
+        wgsl.contains("const TEXT_CONTRAST: f32 = 0.5;")
+            && wgsl.contains("let c = TEXT_CONTRAST * srgb_to_linear(clamp(1.0 - src, 0.0, 1.0));"),
+        "WGSL 的 TEXT_CONTRAST / linDst 衰减与 HLSL 不一致"
+    );
+
+    // 4x 子样本覆盖率（Skia SkScalerContext.cpp:625）：HLSL/WGSL 必须都有。
+    assert!(
+        hlsl.contains("float msdf_coverage_4x(") && hlsl.contains("coverage = msdf_coverage_4x("),
+        "HLSL 缺少 4x 子样本覆盖率平滑（灰度 MSDF 硬边成因）"
+    );
+    assert!(
+        wgsl.contains("fn msdf_coverage_4x(") && wgsl.contains("coverage = msdf_coverage_4x("),
+        "WGSL 缺少 4x 子样本覆盖率平滑"
     );
 }
 

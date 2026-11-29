@@ -19,23 +19,36 @@ float3 nv12_to_rgb(float4 texel) {
 }
 #endif
 
-// 覆盖率对比度预扭曲，照 Skia `SkMaskGamma::apply_contrast`：
-// `a' = a + (1-a) * contrast * a`（默认 contrast = 0.5，SK_GAMMA_CONTRAST）。
-// 线性 alpha 混合会把细笔画冲淡；预扭曲让中间覆盖率略暗，小字更实、边缘更干净。
-static const float TEXT_CONTRAST = 1.0f;
-float apply_text_contrast(float a) {
-    return a + (1.0f - a) * TEXT_CONTRAST * a;
-}
-float3 apply_text_contrast(float3 a) {
-    return a + (1.0f - a) * TEXT_CONTRAST * a;
-}
-
-// sRGB 传递函数（Skia `SkMaskGamma` 用的分段曲线）。
+// sRGB 传递函数（Skia `SkSRGBColorSpaceLuminance::toLuma/fromLuma`）。
 float srgb_to_linear(float c) {
     return c <= 0.04045f ? c / 12.92f : pow(max((c + 0.055f) / 1.055f, 1e-5f), 2.4f);
 }
 float linear_to_srgb(float c) {
     return c <= 0.0031308f ? c * 12.92f : 1.055f * pow(max(c, 1e-5f), 1.0f / 2.4f) - 0.055f;
+}
+
+// 覆盖率对比度预扭曲 — Skia `SkMaskGamma::apply_contrast`（SkMaskGamma.cpp:74）。
+//
+// ⚠ 关键：Skia 在 `SkTMaskGamma_build_correcting_lut`（SkMaskGamma.cpp:92）里用的是
+// `adjustedContrast = contrast * linDst`，即对比度按**背景的线性亮度**衰减。
+// 白字深底时 dst≈0.1 → linDst≈0.01 → 有效对比度 ≈0.005，几乎不硬化边缘；
+// 之前把 `TEXT_CONTRAST = 1.0` 原样乘进覆盖率，等于放大了 200 倍，把 1.5px
+// 的 smoothstep 过渡带压成 1px 硬芯 —— 真机 15px CJK 灰晕率只有 10.06%，
+// Edge/ClearType 26.36%（zoom 里可见阶梯）。这里按 Skia 的 taper 实现，
+// 使中间灰度覆盖率真正回到过渡带上。
+static const float TEXT_CONTRAST = 0.5f;
+float apply_text_contrast(float a, float src_encoded) {
+    float lin_dst = srgb_to_linear(clamp(1.0f - src_encoded, 0.0f, 1.0f));
+    float c = TEXT_CONTRAST * lin_dst;
+    return a + (1.0f - a) * c * a;
+}
+float3 apply_text_contrast(float3 a, float3 src_encoded) {
+    float3 lin_dst = float3(
+        srgb_to_linear(clamp(1.0f - src_encoded.r, 0.0f, 1.0f)),
+        srgb_to_linear(clamp(1.0f - src_encoded.g, 0.0f, 1.0f)),
+        srgb_to_linear(clamp(1.0f - src_encoded.b, 0.0f, 1.0f)));
+    float3 c = TEXT_CONTRAST * lin_dst;
+    return a + (1.0f - a) * c * a;
 }
 
 // 覆盖率 gamma 预扭曲：Skia `SkTMaskGamma_build_correcting_lut` 的逐像素版本。
@@ -54,11 +67,111 @@ float gamma_correct_coverage(float a, float src_encoded) {
     return clamp((corrected - dst) / denom, 0.0f, 1.0f);
 }
 
+// ── SKIA_A8 / SKIA_LCD16（shader mode 6 / 7）─────────────────────────────────
+// Skia 的覆盖率校正只在 scaler 里发生一次：`SkTMaskGamma_build_correcting_lut`
+// 生成 8×256 张表，按文字色的 BT.709 亮度桶选一张，把 scaler 的最终覆盖率
+// 字节写进 mask。CPU oracle 在 `src/text/gpu_oracle.rs`：
+//   - `skia_lum8`（BT.709 (54,183,19)>>8）
+//   - `skia_scale255(3, bucket)`（3 bit 桶 → 8 bit：`bucket << 5`）
+//   - `skia_build_correcting_lut`（contrast=0.5、gamma=0 → sRGB 传递）
+// 模式 6 直接消费 CPU 已经做完相位 + 4x 栅格化的 A8 覆盖率，**只应用这一张
+// LUT**，不再走 mode 0 的 `apply_text_contrast` + `gamma_correct_coverage`
+// 二次校正；也不需要再做 FIR（FIR 属于 scaler，CPU 侧已包含在最终字节里）。
+float skia_correcting_lut(float a, float3 src_rgb) {
+    // SkColor 的 8 bit 通道与 SkComputeLuminance 的整数运算（oracle skia_lum8）。
+    float3 b = floor(saturate(src_rgb) * 255.0f + 0.5f);
+    float lum8 = floor((b.r * 54.0f + b.g * 183.0f + b.b * 19.0f) / 256.0f);
+    float bucket = floor(lum8 / 32.0f);                 // 0..7
+    float src = (bucket * 32.0f) / 255.0f;              // skia_scale255(3, bucket)
+    float dst = 1.0f - src;
+    float lin_src = srgb_to_linear(src);
+    float lin_dst = srgb_to_linear(dst);
+    // SkMaskGamma.cpp:92：对比度按背景线性亮度衰减，不能直接用 0.5。
+    float srca = a + (1.0f - a) * (0.5f * lin_dst) * a;
+    float lin_out = lin_src * srca + (1.0f - srca) * lin_dst;
+    float encoded = linear_to_srgb(lin_out);
+    float corrected = clamp((encoded - dst) / (src - dst), 0.0f, 1.0f);
+    // crbug 141425：中灰附近撤销不连续分支。
+    if (abs(src - dst) < 1.0f / 256.0f) {
+        corrected = floor(255.0f * srca + 0.5f) / 255.0f;
+    }
+    return corrected;
+}
+
+// ── Skia 的整数 LCD16 blit（`SkBlitter_ARGB32.cpp:36-85`）───────────────────
+// Skia 的最终 RGB 是**逐通道**对 `g_dst` 做整数 blend，不是「预乘覆盖率 +
+// 固定功能 SrcOver」。一个标量 alpha 表达不了三个不同的通道覆盖率，所以
+// mode 7 在这里直接算出最终像素，并用 alpha=1 让固定功能原样写入。
+// CPU（stack.rs）已把 correcting LUT 施加在 FIR 字节上、再打包成 5/6/5；
+// 本分支**不得**再跑 `skia_correcting_lut`（那是 mode 6 的）。
+//
+// 下面每一步都逐位对应 Skia：`gpu_oracle.rs:438-488`（upscale_31_to_32 /
+// blend_32 / skia_lcd_alpha_from_upscaled / skia_blend_lcd16）。
+
+// UNORM8 → 整数字节（`floor(x*255+0.5)`，不做 gamma）。
+int skia_unorm8_to_byte(float v) {
+    return int(floor(saturate(v) * 255.0f + 0.5f));
+}
+// `SkBlitter_ARGB32.cpp:36-39`：value + (value >> 4)，value ∈ [0,31]。
+int skia_upscale_31_to_32(int v) {
+    return v + (v >> 4);
+}
+// `SkBlitter_ARGB32.cpp:41-46`：dst + ((src-dst)*scale >> 5)。C++ 的 `>>`
+// 对负数是算术右移；用 floor(x/32) 写出同一语义，避免在负数上退化为逻辑右移。
+// |(src-dst)*scale| <= 255*32 = 8160，float 表示是精确的。
+int skia_blend_32(int src, int dst, int scale) {
+    return dst + int(floor(float((src - dst) * scale) / 32.0f));
+}
+// `SkBlitter_ARGB32.cpp:57-69`：5/6/5 → 0..32 → 乘 srcA256 → >>8。
+// 图集 RGB 存的是 5/6 位覆盖率扩展到字节后的值（`text_cache.rs:1735-1744`），
+// 先反量化回 5/6 位整数；green 取 6 位的高 5 位（`SK_G16_BITS-5`）。
+int3 skia_lcd16_scales(float3 c565, int src_a8) {
+    int r5 = int(floor(saturate(c565.r) * 31.0f + 0.5f));
+    int g6 = int(floor(saturate(c565.g) * 63.0f + 0.5f));
+    int b5 = int(floor(saturate(c565.b) * 31.0f + 0.5f));
+    int g5 = g6 >> 1;
+    int3 up = int3(skia_upscale_31_to_32(r5),
+                   skia_upscale_31_to_32(g5),
+                   skia_upscale_31_to_32(b5));
+    int src_a256 = src_a8 + (src_a8 >> 7);              // SkAlpha255To256
+    return int3((up.r * src_a256) >> 8,
+                (up.g * src_a256) >> 8,
+                (up.b * src_a256) >> 8);
+}
+
 // Skia `pack4xHToMask` 的 12-tap 高斯 FIR：R/G/B 三个子像素中心分别在
 // 1/6、1/2、5/6 px。系数和 = 272/256 = 1.0625，模拟轻微墨迹扩散。
 static const float FIR_R[12] = { 3, 11, 28, 51, 64, 57, 36, 16, 5, 1, 0, 0 };
 static const float FIR_G[12] = { 0, 2, 8, 22, 43, 61, 61, 43, 22, 8, 2, 0 };
 static const float FIR_B[12] = { 0, 0, 1, 5, 16, 36, 57, 64, 51, 28, 11, 3 };
+
+/// Skia `SkScalerContext.cpp:625` 的 `samplesPerPixel = 4`：真实覆盖率来自
+/// 一个**设备像素**内 4 个等距横向子样本的均值，采样点钉在设备像素网格的
+/// `floor(clip.x) + {1/8, 3/8, 5/8, 7/8}`，而不是相对字形四边形中心。
+///
+/// 相位 1（device-pixel phase）：`sample_bias_px = floor(clip.x) - clip.x`，
+/// 于是相对当前片元（SV_Position 在像素中心）的偏移是
+/// `off = sample_bias_px + (k + 0.5) * 0.25`。同一字形在不同小数 x 上落到不同的
+/// 设备子样本位置，才有 ClearType 的相位结构；旧式 `off=(k-1.5)*0.25` 把采样
+/// 绑在四边形/片元中心上，相位信息被丢掉。
+///
+/// 等权 4 样本、零交叉仍在像素中心、emb 语义均不变（阶段 0 的
+/// `{-3/8,-1/8,+1/8,+3/8}` 盒式核在 `clip.x` 恰为像素中心时是新式在
+/// `sample_bias_px=-0.5` 的特例）。`duv_dx` 是一个屏幕像素的 UV 步长，
+/// 所以 `off` 的单位就是屏幕像素。
+float msdf_coverage_4x(float2 uv, float duv_dx, float aa, float emb, float median,
+                       float sample_bias_px) {
+    float c = 0.0f;
+    [unroll]
+    for (int k = 0; k < 4; ++k) {
+        // 设备像素网格：floor(clip.x) + 1/8,3/8,5/8,7/8。
+        float off = sample_bias_px + (float(k) + 0.5f) * 0.25f;
+        float3 s = g_tex.Sample(g_smp, uv + float2(duv_dx * off, 0.0)).rgb;
+        float sd = max(min(s.r, s.g), min(max(s.r, s.g), s.b));
+        c += smoothstep(0.5 - aa - emb, 0.5 + aa - emb, sd);
+    }
+    return c * 0.25f;
+}
 
 /// 算出这一片元的**预乘**源色（不含任何混合）。
 ///
@@ -69,6 +182,11 @@ float4 ShadeSource(VSOut i) {
     // 字形 LCD 分支需要「每像素的 uv 步长」。导数必须在分支**外**求：HLSL
     // 对非一致控制流里的 ddx 会报警，而字形那一支虽是逐绘制常量，编译器不知道。
     float duv_dx = ddx(i.uv.x);
+
+    // 设备像素网格相位（阶段 1）：SV_Position 已经是设备像素坐标，不需要新顶点
+    // 字段。`floor(clip.x) - clip.x` 把片元位置换算到「本像素左边缘」的相对坐标，
+    // 4x 覆盖率与 LCD FIR 共用它，采样点才会钉在设备像素网格上。
+    float sample_bias_px = floor(i.clip.x) - i.clip.x;
 
     // kind == 5：**SVG 式像素偏移玻璃**（便宜版液态玻璃）。
     //
@@ -234,6 +352,8 @@ float4 ShadeSource(VSOut i) {
         float src_lum = dot(src_rgb, float3(0.2126f, 0.7152f, 0.0722f));
         // LCD 分支把逐通道覆盖率直接乘进 RGB，末尾不能再乘一次标量 coverage。
         bool per_channel_rgb = false;
+        // SKIA_A8 / SKIA_LCD16 的覆盖率已由 LUT 校正过一次，末尾不能再校正。
+        bool skip_text_correction = false;
 
         // 屏幕空间导数决定过渡带宽度：一个屏幕像素对应多少 SDF 值域变化，
         // 就取半个像素作为 smoothstep 半宽。固定 `w` 在缩放/不同基准档下会
@@ -242,7 +362,11 @@ float4 ShadeSource(VSOut i) {
         float s_msdf = max(min(texel.r, texel.g), min(max(texel.r, texel.g), texel.b));
         float aa = clamp(0.25 * fwidth(s_msdf), 1e-5, 0.5);
         // CPU 参考光栅与无导数环境用 `w` 兜底。
-        aa = max(aa, w * 0.15);
+        // 2026-11 CLI 实测：0.15 档使 15px CJK 的过渡带只有 0.25 屏幕像素，
+        // 笔画呈 1px 硬芯（灰度过渡只占 2.9%，真机 Edge 占 11~21%）。
+        // 用排版端按 AA_BAND 算出的整档 `w`（=0.75 屏幕像素半宽）作下限，
+        // 让小字笔画有与 ClearType 可比的软过渡，而不改固定的 0.25*fwidth 系数。
+        aa = max(aa, w * 1.0);
 
         if (mode < 0.5) {
             // 替身/降级：没有真实距离场，退回覆盖率位图。
@@ -250,17 +374,19 @@ float4 ShadeSource(VSOut i) {
         } else if (mode < 1.5) {
             coverage = smoothstep(0.5 - aa, 0.5 + aa, texel.r);
         } else if (mode < 2.5) {
-            coverage = smoothstep(0.5 - aa - emb, 0.5 + aa - emb, s_msdf);
+            // 灰度 MSDF：4x 子样本均值覆盖率（Skia SkScalerContext.cpp:625 的原理）。
+            // 中心零交叉不动 ⇒ 笔画宽度不回退；边缘从 1px 硬芯变成软过渡。
+            coverage = msdf_coverage_4x(i.uv, duv_dx, aa, emb, s_msdf, sample_bias_px);
         } else if (mode < 4.5) {
-            // LCD：Skia 的 12-tap 高斯 FIR。BGR 把偏移方向反过来。
-            // 直接在 MSDF 上按子像素位置取覆盖率，再用 R/G/B 三组权重卷积，
-            // 比早先 3 点等权采样更接近 ClearType：彩边更少、细竖边更稳。
+            // LCD：Skia 的 12-tap 高斯 FIR。BGR 只镜像 taps 方向，不改变像素网格
+            // 偏置。FIR_R/G/B 的加权中心正是像素内的 1/6、1/2、5/6；加上同一份
+            // sample_bias_px 后，三个子像素中心一起落到设备像素网格上。
             float dir = (mode < 3.5) ? 1.0 : -1.0;
             float3 cov = 0;
             [unroll]
             for (int k = 0; k < 12; ++k) {
-                float off = (float(k) - 5.5f) * 0.25f;
-                float3 s3 = g_tex.Sample(g_smp, i.uv + float2(duv_dx * dir * off, 0.0)).rgb;
+                float off = sample_bias_px + dir * (float(k) - 5.5f) * 0.25f;
+                float3 s3 = g_tex.Sample(g_smp, i.uv + float2(duv_dx * off, 0.0)).rgb;
                 float sd = max(min(s3.r, s3.g), min(max(s3.r, s3.g), s3.b));
                 float c = smoothstep(0.5 - aa - emb, 0.5 + aa - emb, sd);
                 cov.r += FIR_R[k] * (1.0f / 256.0f) * c;
@@ -268,7 +394,7 @@ float4 ShadeSource(VSOut i) {
                 cov.b += FIR_B[k] * (1.0f / 256.0f) * c;
             }
             cov = min(cov, 1.0f);
-            cov = apply_text_contrast(cov);
+            cov = apply_text_contrast(cov, src_rgb);
             // 每个子像素按自身通道的文字色做 gamma 预扭曲。
             cov.r = gamma_correct_coverage(cov.r, src_rgb.r);
             cov.g = gamma_correct_coverage(cov.g, src_rgb.g);
@@ -284,15 +410,53 @@ float4 ShadeSource(VSOut i) {
         } else if (mode < 5.5) {
             // CBDT/CBLC 彩色位图：RGBA 已解码在图集里，alpha 即覆盖率；
             // RGB 先预乘自身 alpha，末尾不再乘标量 coverage。
-            coverage = apply_text_contrast(texel.a);
+            coverage = apply_text_contrast(texel.a, src_lum);
             out_rgb = texel.rgb * coverage;
             per_channel_rgb = true;
+        } else if (mode < 6.5) {
+            // SKIA_A8（ZEPHYRA_SKIA_TEXT=1）：CPU 图集 alpha 是 scaler 的最终
+            // 覆盖率字节。这里只做一次 Skia correcting LUT，跳过 mode 0 的
+            // contrast/gamma 二次校正（那正是 A/B 发软、发薄的根源）。
+            coverage = skia_correcting_lut(texel.a, src_rgb);
+            skip_text_correction = true;
+        } else {
+            // SKIA_LCD16：CPU 已经把 correcting LUT 施加在 FIR 字节上并打包成
+            // 5/6/5（SkScalerContext.cpp:430-443）。这里只做 Skia 的整数 LCD
+            // blit（SkBlitter_ARGB32.cpp:48-85）：逐通道对**真实目标像素**混色，
+            // alpha 才用 min/max 规则；没有任何第二道 LUT / 标量 SrcOver。
+            int src_a8 = skia_unorm8_to_byte(i.color.a);
+            int3 scales = skia_lcd16_scales(texel.rgb, src_a8);
+            // Skia `mask == 0 → return dst`；scale 全 0 时同理，discard 保留目标。
+            if (scales.r == 0 && scales.g == 0 && scales.b == 0) {
+                clip(-1.0f);
+            }
+            // 源色从顶点预乘色反解回 paint 的非预乘字节（`quad.rs:670-671` 做了
+            // rgb *= a）；Skia 的 blend_32 收的是非预乘 srcR/srcG/srcB。
+            int3 src8 = int3(floor(saturate(i.color.rgb / max(i.color.a, 1e-4f)) * 255.0f + 0.5f));
+            // 用 Load 而不是 Sample：目标副本与 RT 同尺寸，像素中心整数坐标处
+            // 取到的是**精确的 UNORM8 字节**，滤波插值会破坏整数位精确性。
+            int4 dst = int4(floor(saturate(g_dst.Load(int3(int2(i.clip.xy), 0))) * 255.0f + 0.5f));
+            int src_a256 = src_a8 + (src_a8 >> 7);
+            // SkBlitter_ARGB32.cpp:76-79（skbug 40037823）：srcA-1 回到 [0,255]。
+            int mask_a = (src_a256 - 1) < dst.a
+                       ? min(scales.r, min(scales.g, scales.b))
+                       : max(scales.r, max(scales.g, scales.b));
+            int3 final_rgb = int3(skia_blend_32(src8.r, dst.r, scales.r),
+                                  skia_blend_32(src8.g, dst.g, scales.g),
+                                  skia_blend_32(src8.b, dst.b, scales.b));
+            // Skia 的 alpha 通道：`blend_32(0xFF, dstA, maskA)`（目标不透明时
+            // 恒为 255）。固定功能是预乘 SrcOver，无法同时写出任意 final_a 与
+            // final_rgb；在本管线的不透明文字表面上 src.a=1 ⇒ RGB 原样写入，
+            // alpha 也恰好是 Skia 的 255。
+            // `final_a` 在下面的输出中被 SrcOver 的 src.a=1 替代（不透明目标等价）。
+            int final_a = skia_blend_32(255, dst.a, mask_a);
+            return float4(float3(final_rgb) / 255.0f, 1.0f);
         }
 
         // 灰度/单通道/多通道 SDF：对比度预扭曲 + 按文字亮度做 gamma 覆盖校正。
-        // LCD 与彩色位图已在各自分支内处理（且它们各自的颜色不同，不能用文字色统一校正）。
-        if (!per_channel_rgb) {
-            coverage = apply_text_contrast(coverage);
+        // LCD / 彩色位图 / SKIA 模式已在各自分支内处理，末尾不能再校正。
+        if (!per_channel_rgb && !skip_text_correction) {
+            coverage = apply_text_contrast(coverage, src_lum);
             coverage = gamma_correct_coverage(coverage, src_lum);
         }
 

@@ -1,17 +1,26 @@
-// 覆盖率对比度预扭曲（Skia `SkMaskGamma::apply_contrast`，默认 0.5）。
-const TEXT_CONTRAST: f32 = 1.0;
-fn apply_text_contrast(a: f32) -> f32 {
-    return a + (1.0 - a) * TEXT_CONTRAST * a;
-}
-fn apply_text_contrast3(a: vec3f) -> vec3f {
-    return a + (1.0 - a) * TEXT_CONTRAST * a;
-}
-
+// sRGB 传递函数（Skia `SkSRGBColorSpaceLuminance::toLuma/fromLuma`）。
 fn srgb_to_linear(c: f32) -> f32 {
     return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
 }
 fn linear_to_srgb(c: f32) -> f32 {
     return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);
+}
+
+// 覆盖率对比度预扭曲 — Skia `SkMaskGamma.cpp:74` + `SkTMaskGamma_build_correcting_lut:92`。
+// ⚠ contrast 必须乘背景线性亮度 linDst 后才是有效对比度（白字深底 ≈0.005），
+// 直接把 1.0 乘进覆盖率会把 smoothstep 过渡带压成 1px 硬芯（真机灰晕
+// 10.06% vs Edge 26.36%），即用户看到的锯齿。HLSL 同一份实现。
+const TEXT_CONTRAST: f32 = 0.5;
+fn apply_text_contrast(a: f32, src: f32) -> f32 {
+    let c = TEXT_CONTRAST * srgb_to_linear(clamp(1.0 - src, 0.0, 1.0));
+    return a + (1.0 - a) * c * a;
+}
+fn apply_text_contrast3(a: vec3f, src: vec3f) -> vec3f {
+    let lin_dst = vec3f(srgb_to_linear(clamp(1.0 - src.r, 0.0, 1.0)),
+                        srgb_to_linear(clamp(1.0 - src.g, 0.0, 1.0)),
+                        srgb_to_linear(clamp(1.0 - src.b, 0.0, 1.0)));
+    let c = TEXT_CONTRAST * lin_dst;
+    return a + (vec3f(1.0) - a) * c * a;
 }
 fn gamma_correct_coverage(a: f32, src: f32) -> f32 {
     let dst = 1.0 - src;
@@ -21,6 +30,57 @@ fn gamma_correct_coverage(a: f32, src: f32) -> f32 {
     let lin_d = srgb_to_linear(dst);
     let out = linear_to_srgb(lin_s * a + lin_d * (1.0 - a));
     return clamp((out - dst) / denom, 0.0, 1.0);
+}
+
+// ── SKIA_A8 / SKIA_LCD16（mode 6 / 7）：与 HLSL 同一份 Skia correcting LUT ──
+// 与 HLSL `skia_correcting_lut` 严格镜像；CPU oracle 为
+// `src/text/gpu_oracle.rs` 的 skia_lum8 / skia_scale255(3,·) /
+// skia_build_correcting_lut（contrast=0.5、gamma=0）。
+fn skia_correcting_lut(a: f32, src_rgb: vec3f) -> f32 {
+    let b = floor(clamp(src_rgb, vec3f(0.0), vec3f(1.0)) * 255.0 + vec3f(0.5));
+    let lum8 = floor((b.r * 54.0 + b.g * 183.0 + b.b * 19.0) / 256.0);
+    let bucket = floor(lum8 / 32.0);
+    let src = (bucket * 32.0) / 255.0;
+    let dst = 1.0 - src;
+    let lin_src = srgb_to_linear(src);
+    let lin_dst = srgb_to_linear(dst);
+    let srca = a + (1.0 - a) * (0.5 * lin_dst) * a;
+    let lin_out = lin_src * srca + (1.0 - srca) * lin_dst;
+    let encoded = linear_to_srgb(lin_out);
+    var corrected = clamp((encoded - dst) / (src - dst), 0.0, 1.0);
+    if (abs(src - dst) < 1.0 / 256.0) {
+        corrected = floor(255.0 * srca + 0.5) / 255.0;
+    }
+    return corrected;
+}
+
+// ── Skia 整数 LCD16 blit（与 HLSL shade.hlsli 逐项镜像）─────────────────────
+// CPU 已把 correcting LUT 施加在 FIR 字节上并打包成 5/6/5；mode 7 直接算出
+// 最终像素（SkBlitter_ARGB32.cpp:36-85），不再做第二道 LUT / 标量 SrcOver。
+// 对应 CPU oracle：gpu_oracle.rs:438-488。
+
+fn skia_unorm8_to_byte(v: f32) -> i32 {
+    return i32(floor(clamp(v, 0.0, 1.0) * 255.0 + 0.5));
+}
+fn skia_upscale_31_to_32(v: i32) -> i32 {
+    return v + (v >> 4);
+}
+fn skia_blend_32(src: i32, dst: i32, scale: i32) -> i32 {
+    // C++ 的 `>>` 对负数为算术右移；floor(x/32) 同义（|x|<=8160，f32 精确）。
+    return dst + i32(floor(f32((src - dst) * scale) / 32.0));
+}
+fn skia_lcd16_scales(c565: vec3f, src_a8: i32) -> vec3i {
+    let r5 = i32(floor(clamp(c565.r, 0.0, 1.0) * 31.0 + 0.5));
+    let g6 = i32(floor(clamp(c565.g, 0.0, 1.0) * 63.0 + 0.5));
+    let b5 = i32(floor(clamp(c565.b, 0.0, 1.0) * 31.0 + 0.5));
+    let g5 = g6 >> 1;
+    let up = vec3i(skia_upscale_31_to_32(r5),
+                   skia_upscale_31_to_32(g5),
+                   skia_upscale_31_to_32(b5));
+    let src_a256 = src_a8 + (src_a8 >> 7);
+    return vec3i((up.r * src_a256) >> 8,
+                 (up.g * src_a256) >> 8,
+                 (up.b * src_a256) >> 8);
 }
 
 /// NV12 的 Y 平面 + 交错 UV 平面 → 与 D3D11 NV12 SRV 同形状的 (Y,U,V,1)。
@@ -48,6 +108,23 @@ const FIR_R = array<f32, 12>(3.0, 11.0, 28.0, 51.0, 64.0, 57.0, 36.0, 16.0, 5.0,
 const FIR_G = array<f32, 12>(0.0, 2.0, 8.0, 22.0, 43.0, 61.0, 61.0, 43.0, 22.0, 8.0, 2.0, 0.0);
 const FIR_B = array<f32, 12>(0.0, 0.0, 1.0, 5.0, 16.0, 36.0, 57.0, 64.0, 51.0, 28.0, 11.0, 3.0);
 
+/// Skia `SkScalerContext.cpp:625` 的 4x 子样本覆盖率：采样点钉在**设备像素网格**
+/// `floor(clip.x) + {1/8,3/8,5/8,7/8}` 上。`sample_bias_px = floor(clip.x) - clip.x`
+/// 由片元位置换算到本像素左边缘，off = sample_bias_px + (k+0.5)*0.25。
+/// 同一字形在不同小数 x 上才会落到不同子样本位置（ClearType 相位结构）。
+/// 等权 4 样本、零交叉、emb 语义不变。与 HLSL `msdf_coverage_4x` 严格镜像。
+fn msdf_coverage_4x(uv: vec2f, duv_dx: f32, aa: f32, emb: f32, median: f32,
+                    sample_bias_px: f32) -> f32 {
+    var c = 0.0;
+    for (var k = 0; k < 4; k = k + 1) {
+        let off = sample_bias_px + (f32(k) + 0.5) * 0.25;
+        let s = textureSample(g_tex, g_smp, uv + vec2f(duv_dx * off, 0.0)).rgb;
+        let sd = max(min(s.r, s.g), min(max(s.r, s.g), s.b));
+        c = c + smoothstep(0.5 - aa - emb, 0.5 + aa - emb, sd);
+    }
+    return c * 0.25;
+}
+
 /// 算出这一片元的**预乘**源色（不含任何混合）。
 ///
 /// 抽出来是因为「算出源色」这部分与混合模式**完全无关**，共用一份才不会出现
@@ -57,6 +134,10 @@ fn shade_source(i: VsOut, nv12: bool) -> vec4f {
     // 字形 LCD 分支需要「每像素的 uv 步长」。导数在分支外求：WGSL 的 uniform
     // 分析会拒绝非一致控制流里的 dpdx。
     let duv_dx = dpdx(i.uv.x);
+
+    // 设备像素网格相位（阶段 1）：@builtin(position) 已是设备像素坐标，无新顶点字段。
+    // 4x 覆盖率与 LCD FIR 共用这一份偏置，采样点才钉在设备像素网格上。
+    let sample_bias_px = floor(i.clip.x) - i.clip.x;
 
     // kind == 3：已 CPU 三角化的多边形。**不采样纹理**，直接返回顶点色。
     //
@@ -89,32 +170,38 @@ fn shade_source(i: VsOut, nv12: bool) -> vec4f {
         let src_lum = dot(src_rgb, vec3f(0.2126, 0.7152, 0.0722));
         // LCD 分支把逐通道覆盖率直接乘进 RGB，末尾不能再乘一次标量 coverage。
         var per_channel_rgb = false;
+        // SKIA_A8/LCD16 的覆盖率已经过一次 LUT，末尾跳过二次校正。
+        var skip_text_correction = false;
 
         // 屏幕空间导数决定过渡带宽度：一个屏幕像素对应的 SDF 变化量取一半
         // 作为 smoothstep 半宽。固定 w 在不同缩放/基准档下会偏宽（糊）或
         // 偏窄（锯齿）；fwidth 自适应。导数必须在分支外求（uniform 控制流）。
         let s_msdf = max(min(texel.r, texel.g), min(max(texel.r, texel.g), texel.b));
-        let aa = max(clamp(0.25 * fwidth(s_msdf), 0.00001, 0.5), w * 0.15);
+        // 与 HLSL 一致：用排版端按 AA_BAND 算出的整档 w 作过渡带下限。
+        let aa = max(clamp(0.25 * fwidth(s_msdf), 0.00001, 0.5), w * 1.0);
 
         if (mode < 0.5) {
             coverage = texel.a;
         } else if (mode < 1.5) {
             coverage = smoothstep(0.5 - aa, 0.5 + aa, texel.r);
         } else if (mode < 2.5) {
-            coverage = smoothstep(0.5 - aa - emb, 0.5 + aa - emb, s_msdf);
+            // 灰度 MSDF：4x 子样本均值覆盖率（Skia SkScalerContext.cpp:625）。
+            coverage = msdf_coverage_4x(i.uv, duv_dx, aa, emb, s_msdf, sample_bias_px);
         } else if (mode < 4.5) {
-            // LCD：Skia 12-tap 高斯 FIR（R/G/B 中心在 1/6、1/2、5/6 px）。
+            // LCD：Skia 12-tap 高斯 FIR。三个通道的加权中心是像素内 1/6、1/2、5/6；
+            // 加同一份 sample_bias_px 后落到设备像素网格。BGR 只镜像 taps（dir），
+            // 网格偏置不镜像。与 HLSL 严格镜像。
             let dir = select(-1.0, 1.0, mode < 3.5);
             var cov = vec3f(0.0);
             for (var k = 0; k < 12; k = k + 1) {
-                let off = (f32(k) - 5.5) * 0.25;
-                let s3 = textureSample(g_tex, g_smp, i.uv + vec2f(duv_dx * dir * off, 0.0)).rgb;
+                let off = sample_bias_px + dir * (f32(k) - 5.5) * 0.25;
+                let s3 = textureSample(g_tex, g_smp, i.uv + vec2f(duv_dx * off, 0.0)).rgb;
                 let sd = max(min(s3.r, s3.g), min(max(s3.r, s3.g), s3.b));
                 let c = smoothstep(0.5 - aa - emb, 0.5 + aa - emb, sd);
                 cov = cov + vec3f(FIR_R[k], FIR_G[k], FIR_B[k]) * (c / 256.0);
             }
             cov = min(cov, vec3f(1.0));
-            cov = apply_text_contrast3(cov);
+            cov = apply_text_contrast3(cov, src_rgb);
             cov = vec3f(gamma_correct_coverage(cov.r, src_rgb.r),
                         gamma_correct_coverage(cov.g, src_rgb.g),
                         gamma_correct_coverage(cov.b, src_rgb.b));
@@ -126,13 +213,35 @@ fn shade_source(i: VsOut, nv12: bool) -> vec4f {
             per_channel_rgb = true;
         } else if (mode < 5.5) {
             // CBDT/CBLC 彩色位图：RGBA 已解码在图集里，alpha 即覆盖率。
-            coverage = apply_text_contrast(texel.a);
+            coverage = apply_text_contrast(texel.a, src_lum);
             out_rgb = texel.rgb * coverage;
             per_channel_rgb = true;
+        } else if (mode < 6.5) {
+            // SKIA_A8：CPU 图集 alpha 是 scaler 最终覆盖率；只过一次 Skia LUT。
+            coverage = skia_correcting_lut(texel.a, src_rgb);
+            skip_text_correction = true;
+        } else {
+            // SKIA_LCD16：CPU 图集已是 LUT 后的 5/6/5；整数 blit 直接算出最终色。
+            let src_a8 = skia_unorm8_to_byte(i.color.a);
+            let scales = skia_lcd16_scales(texel.rgb, src_a8);
+            if (scales.r == 0 && scales.g == 0 && scales.b == 0) { discard; }
+            let src8 = vec3i(floor(clamp(i.color.rgb / max(i.color.a, 0.0001),
+                                          vec3f(0.0), vec3f(1.0)) * 255.0 + 0.5));
+            let dst4 = textureLoad(g_dst, vec2i(i.clip.xy), 0);
+            let dst = vec4i(floor(clamp(dst4, vec4f(0.0), vec4f(1.0)) * 255.0 + 0.5));
+            let src_a256 = src_a8 + (src_a8 >> 7);
+            let mask_a = select(max(scales.r, max(scales.g, scales.b)),
+                                min(scales.r, min(scales.g, scales.b)),
+                                (src_a256 - 1) < dst.a);
+            let final_rgb = vec3i(skia_blend_32(src8.r, dst.r, scales.r),
+                                  skia_blend_32(src8.g, dst.g, scales.g),
+                                  skia_blend_32(src8.b, dst.b, scales.b));
+            // 固定功能是预乘 SrcOver：alpha=1 ⇒ 最终 RGB 原样写入。
+            return vec4f(vec3f(final_rgb) / 255.0, 1.0);
         }
 
-        if (!per_channel_rgb) {
-            coverage = apply_text_contrast(coverage);
+        if (!per_channel_rgb && !skip_text_correction) {
+            coverage = apply_text_contrast(coverage, src_lum);
             coverage = gamma_correct_coverage(coverage, src_lum);
         }
 

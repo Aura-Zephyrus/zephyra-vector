@@ -8,20 +8,20 @@
 //!
 //! | earcut | 本文件 |
 //! |---|---|
-//! | `linkedList` | [`Earcut::linked_list`] |
-//! | `filterPoints` | [`Earcut::filter_points`] |
-//! | `earcutLinked` | [`Earcut::earcut_linked`] |
-//! | `isEar` / `isEarHashed` | [`Earcut::is_ear`] / [`Earcut::is_ear_hashed`] |
-//! | `indexCurve` / `sortLinked` / `zOrder` | [`Earcut::index_curve`] / [`Earcut::sort_linked`] / [`z_order`] |
-//! | `cureLocalIntersections` | [`Earcut::cure_local_intersections`] |
-//! | `splitEarcut` / `isValidDiagonal` | [`Earcut::split_earcut`] / [`Earcut::is_valid_diagonal`] |
-//! | `eliminateHoles` / `eliminateHole` | [`Earcut::eliminate_holes`] / [`Earcut::eliminate_hole`] |
-//! | `findHoleBridge` | [`Earcut::find_hole_bridge`] |
-//! | `splitPolygon` | [`Earcut::split_polygon`] |
-//! | `insertNode` / `removeNode` | [`Earcut::insert_node`] / [`Earcut::remove_node`] |
+//! | `linkedList` | `Earcut::linked_list` |
+//! | `filterPoints` | `Earcut::filter_points` |
+//! | `earcutLinked` | `Earcut::earcut_linked` |
+//! | `isEar` / `isEarHashed` | `Earcut::is_ear` / `Earcut::is_ear_hashed` |
+//! | `indexCurve` / `sortLinked` / `zOrder` | `Earcut::index_curve` / `Earcut::sort_linked` / `z_order` |
+//! | `cureLocalIntersections` | `Earcut::cure_local_intersections` |
+//! | `splitEarcut` / `isValidDiagonal` | `Earcut::split_earcut` / `Earcut::is_valid_diagonal` |
+//! | `eliminateHoles` / `eliminateHole` | `Earcut::eliminate_holes` / `Earcut::eliminate_hole` |
+//! | `findHoleBridge` | `Earcut::find_hole_bridge` |
+//! | `splitPolygon` | `Earcut::split_polygon` |
+//! | `insertNode` / `removeNode` | `Earcut::insert_node` / `Earcut::remove_node` |
 //!
 //! 唯一改动是把「ptr_of」换成「`Vec` 下标」。这是机械替换：`prev`/`next`/`prev_z`/
-//! `next_z` 四个字段的语义与更新时机完全照原版，节点被 [`Earcut::remove_node`]
+//! `next_z` 四个字段的语义与更新时机完全照原版，节点被 `Earcut::remove_node`
 //! 摘掉后**留在 arena 里不复用**（与原版的 GC 行为一致），所以下标始终有效。
 //!
 //! # 为什么不用扫线分解（Skia `GrTriangulator` 的做法）

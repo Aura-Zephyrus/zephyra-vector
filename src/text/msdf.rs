@@ -111,13 +111,16 @@ impl OutlineBuilder for Collector {
 /// `px_per_unit = px / upem`（与 `ab_glyph` 内部的水平缩放因子一致），
 /// `origin` 是 `ab_glyph` 报出的 `px_bounds.min` —— 两者一起保证 MSDF 与
 /// 覆盖率位图像素对齐。
-pub fn outline_segments(
+///
+/// 返回的是逐条闭合轮廓的顶点序列（不是线段）；`outline_segments` 在它上面
+/// 做扁平化。保留轮廓边界让调用方可以做轮廓级变换（例如合成粗体的法线外扩）。
+pub fn outline_contours(
     font_bytes: &[u8],
     glyph_id: u16,
     px_per_unit: f32,
     origin: (f32, f32),
     variations: &[([u8; 4], f32)],
-) -> Vec<Segment> {
+) -> Vec<Vec<(f32, f32)>> {
     let Ok(mut face) = Face::parse(font_bytes, 0) else {
         return Vec::new();
     };
@@ -167,8 +170,13 @@ pub fn outline_segments(
         }
     }
 
+    transformed
+}
+
+/// 把闭合轮廓扁平化成线段（与 `outline_segments` 的历史输出逐项一致）。
+pub fn segments_from_contours(contours: &[Vec<(f32, f32)>]) -> Vec<Segment> {
     let mut segments = Vec::new();
-    for c in transformed {
+    for c in contours {
         let n = c.len();
         if n < 2 {
             continue;
@@ -182,6 +190,23 @@ pub fn outline_segments(
         }
     }
     segments
+}
+
+/// 历史入口：扁平化后的轮廓线段。保留它以免调用点与测试改动。
+pub fn outline_segments(
+    font_bytes: &[u8],
+    glyph_id: u16,
+    px_per_unit: f32,
+    origin: (f32, f32),
+    variations: &[([u8; 4], f32)],
+) -> Vec<Segment> {
+    segments_from_contours(&outline_contours(
+        font_bytes,
+        glyph_id,
+        px_per_unit,
+        origin,
+        variations,
+    ))
 }
 
 /// 点到线段的无符号距离。

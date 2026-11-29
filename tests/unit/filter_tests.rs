@@ -666,3 +666,24 @@ fn enum_by_index(i: usize) -> BlendMode {
     ];
     ALL[i]
 }
+
+#[test]
+fn coverage_prescale_matches_skia_rule() {
+    use BlendMode::*;
+    // SkBlendMode.cpp:36-50: Dst / DstOver / Plus always; sa-term modes only
+    // with grayscale coverage; everything else never.
+    for mode in [Dst, DstOver, Plus] {
+        assert!(mode.should_pre_scale_coverage(false));
+        assert!(mode.should_pre_scale_coverage(true));
+    }
+    for mode in [DstOut, SrcATop, SrcOver, Xor] {
+        assert!(mode.should_pre_scale_coverage(false));
+        assert!(!mode.should_pre_scale_coverage(true));
+    }
+    for mode in [
+        Clear, Src, SrcIn, SrcOut, DstIn, DstATop, Modulate, Screen, Multiply,
+    ] {
+        assert!(!mode.should_pre_scale_coverage(false));
+        assert!(!mode.should_pre_scale_coverage(true));
+    }
+}

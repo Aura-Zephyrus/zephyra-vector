@@ -51,9 +51,10 @@
 //!   （含 p2 透视方向）、transform、clip（含 PaintGlyph 的轮廓 bbox）与 composite
 //!   在栅格化阶段精确合成为 RGBA 位图。CBDT 仍缺真实字体样本验证 y 偏移。`TextStyle::lcd` 默认关闭。
 //! - **LCD 子像素混合**：shader 用 Skia 12-tap FIR 生成 R/G/B 各自覆盖率，并做
-//!   亮度感知的 sRGB 覆盖校正；alpha 取三通道最大值（Skia 会按 src/dst alpha
-//!   选 min 或 max，当前单 pass 拿不到 dst alpha，故固定取 max）。它仍不是 GPU
-//!   双源混合那种逐通道 dst 系数，但三个子像素颜色各自独立。
+//!   亮度感知的 sRGB 覆盖校正；alpha 的 min/max 规则已按真实 dst alpha 落地
+//!   （`shaders/hlsl/shade.hlsli:403-408`），mode 7 是完整的 Skia 整数 LCD blit
+//!   （同文件 `:427-453`）。剩余仅下面 4 项：双源逐通道 dst 系数、mask filter
+//!   一致性守卫、48 px 上限的打包 strike 描述符 / 相位图集、`g_dst` 新鲜度。
 //! - `GlyphSource::advance` 仍是单字符接口（用于光标定位等场景）；完整排版请走
 //!   [`GlyphSource::shape`] 与 [`crate::text::TextEngine::shape`]。
 
@@ -64,12 +65,42 @@ pub mod ab_glyph_source;
 pub mod atlas;
 pub mod color;
 pub mod color_raster;
+// Wave-1 C 的测试里有三处 clippy 风格告警；该文件归所有者，仅在此抑制。
+#[allow(
+    clippy::precedence,
+    clippy::needless_range_loop,
+    clippy::cloned_ref_to_slice_refs,
+    rustdoc::broken_intra_doc_links
+)]
+pub mod coverage_raster;
 pub mod fontset;
+// Wave-1 D 的 `AtlasGeneration::new` 缺少 Default；所有者文件不可改，在此抑制。
+#[allow(clippy::new_without_default)]
+pub mod gpu_oracle;
+pub mod hinting;
 pub mod msdf;
 pub mod png;
 pub mod sdf;
+// `skia_edges.rs` 的 `generate_a8_mask_skia` 有 8 个 Skia 对照参数；该文件归轮廓所有者，
+// 仅在此定点抑制 clippy，使新模块接入后工作区门禁仍为 -D warnings 干净。
+#[allow(clippy::too_many_arguments)]
+pub mod skia_edges;
+// `shaper` / `text_cache` 各自用 `#[path]` 引入同一份 sfnt，顶层模块也公开一份；
+// clippy 的 duplicate_mod 对这种刻意复用误报，故在此抑制（不改 Wave 包文件）。
+#[allow(clippy::duplicate_mod)]
+pub mod sfnt;
 pub mod shape;
+pub mod shaper;
+// Wave-1 A 的 const `floor()` 需要 1.90 MSRV；该文件归所有者，此处抑制告警。
+#[allow(clippy::incompatible_msrv)]
+pub mod skia_math;
 pub mod stack;
+pub mod synthetic_bold;
+/// `text-stroke` 的 SDF 环生成（G09）。纯 f32/字节运算，不碰 shader。
+pub mod text_stroke;
+// Wave-2 G 的文档引用私有 `#[path]` 重导出类型；该文件归所有者，此处抑制 rustdoc 告警。
+#[allow(rustdoc::private_intra_doc_links)]
+pub mod text_cache;
 
 pub use crate::paint::LcdOrder;
 pub use ab_glyph_source::{from_font_file, from_system_font, AbGlyphSource, FONT_OVERRIDE_ENV};
@@ -78,6 +109,24 @@ pub use sdf::{sdf_tier, SDF_BASE_PX, SDF_PADDING, SDF_SPREAD, SDF_TIERS};
 pub use shape::{
     bidi_runs, hyphenation_opportunities, line_break_opportunities, ShapedGlyph, ShapedRun,
 };
+
+/// Skia 1:1 纯 Rust 文本路径的环境开关名。
+///
+/// 默认**关闭**：现有 MSDF + GPU FIR 路径原样保留，便于同机 A/B。
+/// 设为 `1` / `true` / `on`（大小写不敏感）时，`TextStack` 在排版与栅格化阶段
+/// 改走 [`shaper`] → [`hinting`] → [`coverage_raster`] → [`text_cache`] 流水线，
+/// 并以 [`sfnt`] / [`skia_math`] / [`gpu_oracle`] 提供的字形、常量与 oracle 为准。
+/// 字体字节取 `ZEPHYRA_FONT`（宿主 gallery 会写入临时字体路径）；读不到字体时
+/// 自动退回原路径，不会 panic。
+pub const SKIA_TEXT_ENV: &str = "ZEPHYRA_SKIA_TEXT";
+
+/// 本次进程是否启用 Skia 1:1 路径（每次读取环境，便于同机对照）。
+pub fn skia_text_enabled() -> bool {
+    matches!(
+        std::env::var(SKIA_TEXT_ENV).ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "True" | "on" | "ON" | "On")
+    )
+}
 
 /// `GlyphAtlas` 的**坐标契约**测试。
 ///
@@ -112,14 +161,26 @@ mod fontset_stack_tests;
 #[path = "../../tests/unit/text/hyphenation_tests.rs"]
 mod hyphenation_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/text/italic_tests.rs"]
+mod italic_tests;
+#[cfg(test)]
 #[path = "../../tests/unit/text/metrics_tests.rs"]
 mod metrics_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/text/optical_tests.rs"]
+mod optical_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/text/path_tests.rs"]
 mod path_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/text/shadow_tests.rs"]
 mod shadow_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/text/stroke_tests.rs"]
+mod stroke_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/text/transform_tests.rs"]
+mod transform_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/text/variation_tests.rs"]
 mod variation_tests;
@@ -173,13 +234,38 @@ pub trait GlyphSource {
     /// 栅格化一个字形为 8 位**有符号距离场**（SDF）。
     ///
     /// `px_size` 是**栅格化基准字号**，不是显示字号：SDF 与字号无关，所有显示
-    /// 字号共用一套位图。[`super::SDF_BASE_PX`] 是推荐值，调用方每次都传它。
+    /// 字号共用一套位图。[`SDF_BASE_PX`] 是推荐值，调用方每次都传它。
     /// 保留这个参数是为了让图集键仍能标明"这份位图是按什么基准生成的"。
     ///
     /// 返回值里 `sdf` 的第 `(0,0)` 像素是留白区左上角，墨迹从
     /// `(SDF_PADDING, SDF_PADDING)` 开始；`width`/`height` 是**墨迹**尺寸。
     /// `None` = 空白字形（空格、零宽字符）—— 它们没有位图，但**有**步进。
     fn rasterize(&mut self, glyph_id: u32, px_size: u32) -> Option<AtlasRaster>;
+
+    /// 设置小字号 CJK 的**轮廓级**合成粗体量（基准档像素）。
+    ///
+    /// 与 `TextStyle::embolden`（SDF 阈值偏移）正交：这里真的推宽轮廓，
+    /// 用来给没有 `wght` 可变轴的静态中文字体补一份更粗实例。
+    /// 默认无操作；只有 `AbGlyphSource` 实现它，且只对 CJK 字形生效。
+    fn set_synthetic_bold(&mut self, _display_px: f32) {}
+
+    /// 字体来源里是否已有斜体 / 倾斜 face。
+    ///
+    /// `TextStyle::font_style` 请求斜体时，`TextStack` 先问这个断言：已有 face
+    /// 就走 face 选择（真实斜体字形），否则才用 `synthetic_bold::shear_sdf`
+    /// 做合成剪切。默认 `false` —— 单字体来源拿不到 face 元数据，宁可合成，
+    /// 也不要对 `font-style: italic` 完全无响应。
+    fn has_italic_face(&self) -> bool {
+        false
+    }
+
+    /// 字形是否属于合成粗体作用范围内的 CJK 区段。
+    ///
+    /// 图集键用它区分"同一字形的常规/加粗两份位图"（见 `stack.rs` 的 `BOLD_FLAG`）。
+    /// 默认 `false`：替身与不实现合成粗体的来源不需要第二份位图。
+    fn is_cjk(&self, _font_id: u32, _glyph_id: u32) -> bool {
+        false
+    }
 
     /// 选择 COLR v1 的 CPAL 调色板。默认无操作（非彩色字形来源）。
     fn set_palette(&mut self, _palette: u16) {}
@@ -382,6 +468,72 @@ impl Default for TextShadow {
     }
 }
 
+/// `font-style`：字形来源选择斜体 face，没有 face 时由排版端做轮廓/覆盖剪切。
+///
+/// 这是 `zstyle` 的 `font-style: normal|italic|oblique` 与 `TextStyle` 之间的
+/// 规范类型；编译器侧的 `text_extra::FontStyle` 只是它的再导出，保证
+/// `PropertyValue::custom` 的 `TypeId` 与这里一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FontStyle {
+    #[default]
+    Normal,
+    Italic,
+    Oblique,
+}
+
+/// `text-transform`：在 BiDi / 断行之前对文本做的大小写变换。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextTransform {
+    #[default]
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+/// `font-optical-sizing`：可变字体 `opsz` 轴是否跟随显示字号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpticalSizing {
+    /// 跟随字号（CSS 默认）。
+    #[default]
+    Auto,
+    /// 显式开启，等同 `Auto`。
+    On,
+    /// 关闭，不写 `opsz` 轴。
+    Off,
+}
+
+/// `text-stroke` 的颜色一半：字面颜色或主题令牌。
+///
+/// 与 `TextShadowToken` 一样，令牌在 `Node::text_style` 里按当前主题解析；
+/// 这里只负责把 `@token` 原样带到解析阶段，不静默回退成黑色。
+#[derive(Debug, Clone, PartialEq)]
+pub enum TextStrokeColor {
+    Color(Color),
+    Token(String),
+}
+
+impl TextStrokeColor {
+    /// `none` 写法使用的全透明颜色。
+    pub fn transparent() -> Self {
+        TextStrokeColor::Color(Color::rgba(0.0, 0.0, 0.0, 0.0))
+    }
+}
+
+/// `text-stroke: <width> <color>` 的**自定义值载荷**（编译器 → 核心）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextStroke {
+    pub width: f32,
+    pub color: TextStrokeColor,
+}
+
+/// 解析后的描边：颜色已由主题令牌解析成真实颜色，可直接送进 quad。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextStrokePaint {
+    pub width: f32,
+    pub color: Color,
+}
+
 /// 文本样式。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextStyle {
@@ -450,13 +602,42 @@ pub struct TextStyle {
     pub embolden: Option<f32>,
     /// 文字阴影；`None` 不画（默认）。
     pub shadow: Option<TextShadow>,
+    /// 字形来源的斜体/倾斜选择；没有对应 face 时由排版端合成剪切。
+    ///
+    /// 对应 CSS `font-style: normal|italic|oblique`（G03）。
+    pub font_style: FontStyle,
+    /// 在 BiDi、断行与整形**之前**施加的大小写变换（G06）。
+    ///
+    /// 变换按字素簇进行，CJK 字符不受影响。
+    pub text_transform: TextTransform,
+    /// `font-optical-sizing`（G13）：`Auto`/`On` 时把显示字号写进 `variations`
+    /// 的 `opsz` 轴，可变字体自动选择匹配的光学尺寸实例。
+    pub optical_sizing: OpticalSizing,
+    /// `font-size-adjust`（G13）：用 x-height 比调整实际绘制字号。
+    ///
+    /// `None` 不调整；测量与栅格化都用调整后的字号（`ShapedText::px_size`）。
+    pub font_size_adjust: Option<f32>,
+    /// 描边（G09）：在字形 quad **之前**发射一圈 SDF 环，再画正文。
+    ///
+    /// `None` 不描边；颜色已解析（不在这里处理 `@token`）。
+    pub text_stroke: Option<TextStrokePaint>,
     /// LCD 子像素排列；`None` 用普通灰度 MSDF。
     ///
-    /// # 逐通道覆盖率
+    /// # 逐通道覆盖率（已在 shader 落地）
     ///
     /// shader 沿水平方向取三次 MSDF 样本，得到 R/G/B 三个子像素各自的覆盖率，
-    /// 分别乘进源颜色的三个通道；alpha 取三通道最大值。这比"统一乘一个均值
-    /// alpha"更接近 ClearType。是否启用由调用方决定（依赖像素排列 RGB/BGR）。
+    /// 分别乘进源颜色的三个通道；alpha 按 Skia 规则对**真实 dst alpha** 取
+    /// min/max（`shaders/hlsl/shade.hlsli:403-408`），mode 7 是 Skia 整数 LCD
+    /// blit（同文件 `:427-453`，含 `skia_blend_32` 与 mask alpha）。旧的
+    /// "固定取 max、拿不到 dst alpha" 说法已过时。
+    ///
+    /// # 剩余 4 项（不是本字段的缺陷，见 `docs/OUR_TEXT_STATE.md` §7.4）
+    ///
+    /// 1. 双源 / 逐通道 dst 系数（覆盖率先乘进源 RGB，alpha 仍只取一个 min/max）。
+    /// 2. `SkMaskFilter` 的 filtered/unfiltered 重建一致性守卫。
+    /// 3. 48 px LCD 上限 + 像素几何 / `Edging`：本层在 quad 发射处按显示字号
+    ///    强制灰度（`render::stack`），但尚无打包 strike 描述符 / 相位图集。
+    /// 4. `g_dst` 新鲜度：min/max 与 mode 7 依赖真实目标副本。
     pub lcd: Option<crate::paint::LcdOrder>,
 }
 
@@ -490,6 +671,11 @@ impl Default for TextStyle {
             decoration_offset: None,
             embolden: None,
             shadow: None,
+            font_style: FontStyle::Normal,
+            text_transform: TextTransform::None,
+            optical_sizing: OpticalSizing::Auto,
+            font_size_adjust: None,
+            text_stroke: None,
             lcd: None,
         }
     }

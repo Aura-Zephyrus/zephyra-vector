@@ -72,6 +72,40 @@ pub struct CornerRadius {
     pub radius: f32,
 }
 
+impl CornerRadius {
+    /// 四角同径。
+    pub const fn uniform(radius: f32) -> Self {
+        Self { radius }
+    }
+
+    /// CSS 重叠曲线规则（W3C CSS Backgrounds §5.5，Skia `SkRRect::scaleRadii`
+    /// 的等价实现）：当相邻两角半径之和超过边长时，按比例缩小**所有**半径。
+    ///
+    /// 本类型是四角同径，于是 `f = min(1, W/(2r), H/(2r))`，等价于
+    /// `r = min(r, W/2, H/2)`。负半径按 0 处理；非有限值退回 0，避免 SDF 里
+    /// 出现 NaN 把整块四边形吃掉。
+    pub fn scaled_to_fit(self, width: f32, height: f32) -> Self {
+        let r = if self.radius.is_finite() {
+            self.radius.max(0.0)
+        } else {
+            0.0
+        };
+        let w = if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        };
+        let h = if height.is_finite() {
+            height.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            radius: r.min(w * 0.5).min(h * 0.5),
+        }
+    }
+}
+
 /// 角形状（CSS `corner-shape`），与 [`CornerRadius`] 配合决定圆角的几何。
 ///
 /// # 语义：CSS `superellipse(K)`

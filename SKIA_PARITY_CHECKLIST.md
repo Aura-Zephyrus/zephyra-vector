@@ -149,3 +149,40 @@
 - [x] 10 个 SVG 资源 LF 行尾；新增 README.md
 - [x] 主仓 `text_style_fingerprint` 测试补齐全部字段
 - [x] GPU 像素级回归放 probes 仓（不进 vector 依赖门禁）
+
+## 补全阶段 E：Skia 1:1 复测准备（2026-11-28，门禁全部 PENDING）
+
+> 历史条目 `:146`「LCD alpha 固定 max 与 Skia min/max 差异」记录的是 2026-11-21
+> 当时的状态；**当前 min/max 已 PORTED**（`shade.hlsli:403-408`、`:440-443`；
+> WGSL `10_shade.wgsl.part:210-234`），该条目不再代表已知限制。
+> 旧文档里仍写「固定取 max」的是 `src/text/mod.rs:53-56,516-523`，归 integrator
+> (`ddf66d`) 所有，本清单不代改。
+
+- [x] 核验 `SKIA_TEXT_AUDIT.md` 的「mode 0 二次校正」前提：`ddf681` 只读核查确认对
+      当前树**不成立** —— Skia 字形走 `GlyphMask::SkiaLcd16` → mode 7
+      (`src/paint.rs:456-457` → `src/render/quad.rs:86-87` → `shade.hlsli:422-453`)，
+      已置 `skip_text_correction`；`Coverage→6` 分支 (`quad.rs:89-94`) 对 Skia 字形不可达。
+      旧审计标记为 **superseded**，见 `docs/SKIA_TEXT_AUDIT_2026-11-28.md`。
+- [x] `#3.1` 现状核验：`shaper.rs` GSUB feature 门控已落地（`ShapeFeatures::reference`、
+      `gated_single_substitutions` / `gated_ligatures`）；`text_cache.rs` 已
+      `pub use … Mask / MaskMode / AtlasTokenKey` (`:113-114`)；`stack.rs` 已用真实
+      `AtlasCache` LRU + `ShapeFeatures`，`SafeShapeFont` 屏蔽已移除 (`:375-392`)。
+- [x] `#2.4` `ignorePreBlend`：`src/paint.rs::normalize_filtered_glyphs` (`:782-805`)
+      在 `DisplayList::push` 把带非恒等滤镜的文本降为灰度/A8 并清 fake bold；
+      三条不变量测试在同一文件。
+- [x] `#3.3` 文档：g95 统一为 **0.697**（`OUR_TEXT_STATE.md:284` 的 0.385 已更正），
+      min/max 行号引用已更新（`OUR_TEXT_STATE.md:200,208-212`）。
+- [x] `#3.0` **强制复测已执行**：当前树（mode 7 + CPU correcting LUT before 565 +
+      integer blit + phase-1 `sample_bias_px`），binary SHA `1E313F6D…411474`、
+      DXBC 40/40，真实 MCP OFF/ON 覆盖 5 个旧审计裁剪 + 9 个 REF_VERDICT 裁剪。
+      **判定 FAIL**（全部 14 裁剪 fringe/runMean/g95 越带，coverage ≤1/255 不满足）；
+      详见 `docs/SKIA_TEXT_AUDIT_2026-11-28.md` §8。旧的「mode 0 二次校正」归因已证伪。
+- [x] 40 DXBC 已由 phase-1-only 重建完成（两入口点，1 VS + 39 PS）。若再加 mode-8，
+      需与 `ddf8e2` 协调做 **一次** phase-1+mode-8 合并重建，
+      `python scripts/verify_dxbc.py` 40/40，重部署 gallery。
+- [x] `#3.2` mode 8：**最终决策 NO-GO，未实现**。`ddf8e2` 独立参考 ±1/255 门禁 NO-GO
+      （最坏 35.195/255 @ phase 3；根因 phase-0 `AA_BAND=0.75`+`0.25*fwidth`，非 device phase）。
+      #3.0 真实 A/B 亦 FAIL，但当前 Skia 字形已走 mode 7（CPU LUT before 565 + 整数
+      blit + `skip_text_correction`），mode 8 的「跳过 mode 0 二次校正」语义与 mode 7
+      **重复**，无法解释残差。按计划归档：`ZEPHYRA_SKIA_TEXT` 永久默认 OFF、标记
+      deprecated；残差归属 CPU mask/LUT。详见 superseder §5 + §8.6。
