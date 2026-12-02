@@ -55,8 +55,18 @@ float3 apply_text_contrast(float3 a, float3 src_encoded) {
 // 假设背景是文字色的感知反色（Skia 的 CanonicalColor 近似），算出「线性光混合
 // 后再编码」的目标值，再反解出让当前 gamma 空间 blend 得到同一结果的 alpha。
 // 这样白色文字不会过粗、黑色文字不会过细，且任意文字颜色都有一致观感。
+//
+// D1 契约：`src_encoded` 来自顶点色反解，而顶点色现在**已经**在
+// `quad::Vertex::quad` 里编码到 sRGB（截图编码器传 false）。所以这里的
+// `srgb_to_linear` 是唯一一次解码，不再是旧管线里叠加在 already-linear 颜色
+// 上的第二次 transfer；本函数本身不要再加 gamma 提升，否则小字会发白糊。
 float gamma_correct_coverage(float a, float src_encoded) {
-    float dst = 1.0f - src_encoded;
+    // D1-DST：Skia 的 CanonicalColor 假设背景是文字色的感知反色（1-src）；
+    // 在深色主题的实际黑底上对 secondary 灰字（src≈0.66）会把目标算成 0.34
+    // 灰，覆盖率低估约 18%（a=0.5: 0.597 vs 正确 0.728）⇒ 字偏暗/发虚。
+    // 后缓冲是 UNORM 直写、深色主题背景就是黑，白字时 1-src 原本也为 0，
+    // 所以按实际背景取 0：白字逐值不变，灰字恢复正确覆盖率。
+    float dst = 0.0f;
     float denom = 2.0f * src_encoded - 1.0f;
     if (abs(denom) < 0.05f) {
         return a; // 中灰文字：线性与 gamma 空间差异很小，避免除零。
@@ -364,9 +374,14 @@ float4 ShadeSource(VSOut i) {
         // CPU 参考光栅与无导数环境用 `w` 兜底。
         // 2026-11 CLI 实测：0.15 档使 15px CJK 的过渡带只有 0.25 屏幕像素，
         // 笔画呈 1px 硬芯（灰度过渡只占 2.9%，真机 Edge 占 11~21%）。
-        // 用排版端按 AA_BAND 算出的整档 `w`（=0.75 屏幕像素半宽）作下限，
-        // 让小字笔画有与 ClearType 可比的软过渡，而不改固定的 0.25*fwidth 系数。
-        aa = max(aa, w * 1.0);
+        // 用排版端按 AA_BAND 算出的整档 `w` 作下限，让小字笔画有与 ClearType
+        // 可比的软过渡，而不改固定的 0.25*fwidth 系数。
+        //
+        // D1：13px 中文字时 w ≈ 0.46，原来的 `w * 1.0` 让 smoothstep 过渡带
+        // 覆盖几乎整条 SDF 值域 —— 字腔被填实、笔画碎片化（灰块症状）。
+        // 封顶到 0.25（与 fwidth 的 0.5 上限同档）后仍有 ~0.5 值域的软边，
+        // 但字腔重新镂空。大字的 w 本来就小，行为逐值不变。
+        aa = max(aa, min(w, 0.25));
 
         if (mode < 0.5) {
             // 替身/降级：没有真实距离场，退回覆盖率位图。

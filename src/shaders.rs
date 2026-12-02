@@ -6,6 +6,15 @@
 //!
 //! HLSL 按功能拆成 `shaders/hlsl/*.hlsli`，`zephyra.hlsl` 只做 `#include` 聚合；
 //! WGSL 没有 include，按 `shaders/wgsl/*.wgsl.part` 文件名字典序拼接。
+//!
+//! # 颜色空间契约（D1）
+//!
+//! 顶点 `COLOR0` 由 [`crate::render::quad::Vertex::quad`] / `Vertex::path` 写入：
+//! RGB **先编码到 sRGB、再预乘 alpha**。所有 PS 变体（含 NV12 与模糊 / 合成）
+//! 看到的都是同一个 sRGB 编码预乘色，后缓冲保持 UNORM 且固定功能混合直接在该
+//! 空间进行；宿主的截图编码因此必须为 `false`。本模块持有这些契约的源与
+//! 已提交的 DXBC —— 改 `.hlsl` / `.hlsli` 必须用 fxc 重编全部 25 + 15 个入口，
+//! 由 `tests/unit/shader_sync_tests.rs` 逐字节核对。
 
 /// 聚合入口（`fxc /E <Entry>` 指向它）。
 pub const HLSL_ENTRY: &str = include_str!("../shaders/hlsl/zephyra.hlsl");

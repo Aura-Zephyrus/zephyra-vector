@@ -14,50 +14,100 @@ fn stack(advance: f32) -> TextStack<FixedWidth> {
 /// （offset 是 y-down、基线之上为负），于是每个字形的**顶部**贴到基线上 ——
 /// 'h' 与 'e' 顶相同、底差一个字高，descender 整个消失。
 /// `FixedWidth` 的 offset 恒 0，测不出这条；所以用 `VaryingOffset`。
-#[test]
-fn small_text_gets_stem_darkening_but_large_text_does_not() {
-    use crate::paint::GlyphMask;
-    for size in [11.0f32, 13.0, 16.0, 20.0] {
-        let mut s = stack(10.0);
-        let st = TextStyle {
-            size,
-            ..Default::default()
-        };
-        let shaped = s.shape("中", &st, None);
-        let (_t, quads) = s.glyph_quads(&shaped, Point::ZERO, &st).unwrap();
-        let GlyphMask::Msdf { embolden, .. } = quads[0].mask else {
-            panic!("默认应为灰度 MSDF");
-        };
-        assert!(
-            (embolden - SMALL_TEXT_EMBOLDEN).abs() < 1e-5,
-            "size={size} 应有小字补墨，实得 {embolden}"
-        );
+/// 与 `FixedWidth` 同形，但如实报告"这是 CJK 字形"，用于钉住小字补墨只对 CJK 生效。
+#[derive(Debug, Default, Clone)]
+struct CjkFixedWidth(FixedWidth);
+
+impl GlyphSource for CjkFixedWidth {
+    fn glyph_id(&mut self, ch: char) -> u32 {
+        self.0.glyph_id(ch)
     }
-    let big = TextStyle {
-        size: 40.0,
+    fn advance(&mut self, glyph_id: u32, px_size: f32) -> f32 {
+        self.0.advance(glyph_id, px_size)
+    }
+    fn rasterize(&mut self, glyph_id: u32, px_size: u32) -> Option<AtlasRaster> {
+        self.0.rasterize(glyph_id, px_size)
+    }
+    fn font_id(&self) -> u32 {
+        self.0.font_id()
+    }
+    fn is_cjk(&self, _font_id: u32, _glyph_id: u32) -> bool {
+        true
+    }
+}
+
+fn embolden_for<S: GlyphSource>(source: S, text: &str, size: f32) -> f32 {
+    use crate::paint::GlyphMask;
+    let mut s = TextStack::new(source);
+    let st = TextStyle {
+        size,
         ..Default::default()
     };
-    let mut s = stack(10.0);
-    let shaped = s.shape("中", &big, None);
-    let (_t, quads) = s.glyph_quads(&shaped, Point::ZERO, &big).unwrap();
+    let shaped = s.shape(text, &st, None);
+    let (_t, quads) = s.glyph_quads(&shaped, Point::ZERO, &st).unwrap();
     let GlyphMask::Msdf { embolden, .. } = quads[0].mask else {
         panic!("默认应为灰度 MSDF");
     };
-    assert_eq!(embolden, 0.0, "大字不应加粗");
+    embolden
+}
+
+#[test]
+fn small_text_stem_darkening_is_cjk_only() {
+    // 拉丁 / 替身来源不实现合成粗体 ⇒ ≤24px 不得套 CJK 的 0.25 阈值偏移，
+    // 否则正文被整体加粗、SDF 阈值平移约 4 个基准像素。
+    for size in [11.0f32, 13.0, 16.0, 20.0] {
+        assert_eq!(
+            embolden_for(FixedWidth { advance: 10.0 }, "A", size),
+            0.0,
+            "size={size} 拉丁字形不应有 CJK 补墨"
+        );
+    }
+    // CJK 行为保持不变。
+    for size in [11.0f32, 13.0, 16.0, 20.0] {
+        assert_eq!(
+            embolden_for(CjkFixedWidth::default(), "中", size),
+            SMALL_TEXT_EMBOLDEN,
+            "size={size} CJK 仍应有小字补墨"
+        );
+    }
+    assert_eq!(
+        embolden_for(CjkFixedWidth::default(), "中", 40.0),
+        0.0,
+        "大字不应加粗"
+    );
 
     // 显式设置必须优先，不能被默认补墨覆盖。
+    use crate::paint::GlyphMask;
     let explicit = TextStyle {
         size: 13.0,
         embolden: Some(0.0),
         ..Default::default()
     };
-    let mut s = stack(10.0);
+    let mut s = TextStack::new(CjkFixedWidth::default());
     let shaped = s.shape("中", &explicit, None);
     let (_t, quads) = s.glyph_quads(&shaped, Point::ZERO, &explicit).unwrap();
     let GlyphMask::Msdf { embolden, .. } = quads[0].mask else {
         panic!("默认应为灰度 MSDF");
     };
     assert_eq!(embolden, 0.0, "显式 embolden 必须优先");
+}
+
+#[test]
+fn bold_atlas_key_separates_cjk_embody_amounts() {
+    let tier = 128;
+    let small = bold_atlas_px(tier, 13.0, true);
+    let medium = bold_atlas_px(tier, 20.0, true);
+    let latin = bold_atlas_px(tier, 13.0, false);
+    assert_ne!(small, medium, "13px(d=1.8) 与 20px(d=1.0) 不得共用位图键");
+    assert_ne!(small & BOLD_AMOUNT_MASK, 0);
+    assert_ne!(medium & BOLD_AMOUNT_MASK, 0);
+    assert_eq!(latin, tier, "拉丁小字没有合成粗体位图");
+    assert_eq!(
+        small & !ATLAS_FLAG_MASK,
+        tier,
+        "掩掉标志位后必须回到栅格基准档"
+    );
+    assert_eq!(medium & !ATLAS_FLAG_MASK, tier);
 }
 
 #[test]

@@ -63,6 +63,11 @@ pub const STEM_DARKEN_MAX_PX: f32 = 24.0;
 /// 合法档位只有 128/256/512，最高位永远空闲。`rasterize` 前会把它掩掉。
 const BOLD_FLAG: u32 = 1 << 31;
 
+/// 合成粗体的**档位**位：`ab_glyph_source::set_synthetic_bold` 在 ≤16px 用
+/// d=1.8、17~24px 用 d=1.0。只靠 `BOLD_FLAG` 会让 13px 与 24px 的 CJK
+/// 共用一份位图（先栅格化的那档被另一档命中），笔画权重随 LRU 淘汰翻转。
+const BOLD_AMOUNT_MASK: u32 = 3 << 27;
+
 /// 图集键里的"合成斜体"标志位（G03）。
 ///
 /// 没有 italic face 时字形走横向剪切，必须和正体分开缓存，否则先栅格化的
@@ -75,7 +80,7 @@ const ITALIC_FLAG: u32 = 1 << 30;
 const STROKE_FLAG: u32 = 1 << 29;
 
 /// 送给 `rasterize_in` 之前必须掩掉的全部图集标志位。
-const ATLAS_FLAG_MASK: u32 = BOLD_FLAG | ITALIC_FLAG | STROKE_FLAG;
+const ATLAS_FLAG_MASK: u32 = BOLD_FLAG | ITALIC_FLAG | STROKE_FLAG | BOLD_AMOUNT_MASK;
 
 /// Skia `SK_MAX_SIZE_FOR_LCDTEXT`：超过这个显示字号 LCD 子像素收益为负，
 /// 强制回退灰度（#2.2）。`LcdOrder` 是显示属性，这里只按显示字号判定。
@@ -182,21 +187,39 @@ pub fn transform_text(text: &str, transform: TextTransform) -> Cow<'_, str> {
 /// 这个字形在当前显示字号下是否需要独立的一份加粗位图。
 fn bold_atlas_px(tier: u32, display_px: f32, is_cjk: bool) -> u32 {
     if is_cjk && display_px <= STEM_DARKEN_MAX_PX {
-        tier | BOLD_FLAG
+        // 与 `ab_glyph_source::set_synthetic_bold` 的两档 d 严格对应：
+        // ≤16px → 1.8，17~24px → 1.0。位图按档分开缓存，权重不再跨字号串味。
+        let amount = if display_px <= 16.0 {
+            1u32 << 27
+        } else {
+            2u32 << 27
+        };
+        tier | BOLD_FLAG | amount
     } else {
         tier
     }
 }
 
 /// 计算这一帧、这个字形的有效 embolden。
-fn effective_embolden(style: &TextStyle, glyph_embolden: f32, display_px: f32) -> f32 {
+fn effective_embolden(
+    style: &TextStyle,
+    glyph_embolden: f32,
+    display_px: f32,
+    is_cjk: bool,
+) -> f32 {
     if let Some(v) = style.embolden {
         return v;
     }
     if glyph_embolden != 0.0 || display_px > STEM_DARKEN_MAX_PX {
         return glyph_embolden;
     }
-    SMALL_TEXT_EMBOLDEN
+    // `SMALL_TEXT_EMBOLDEN` 是为 13~24px CJK 的细笔画准备的（见本文件顶部
+    // 的实测记录）；拉丁小字的笔芯本来就够，套这一档只会让正文整体发糊。
+    if is_cjk {
+        SMALL_TEXT_EMBOLDEN
+    } else {
+        0.0
+    }
 }
 
 /// 解析最终行高，优先级：显式倍数 > strut > 字体真实度量 > 经验值。
@@ -866,7 +889,7 @@ fn ensure_skia_glyph(
     if atlas.touch(font_id, glyph_id, px).is_some() {
         return true;
     }
-    let Some(raster) = pipeline.raster_glyph(font_id, glyph_id, px & !BOLD_FLAG) else {
+    let Some(raster) = pipeline.raster_glyph(font_id, glyph_id, px & !ATLAS_FLAG_MASK) else {
         return false;
     };
     pipeline
@@ -1576,11 +1599,11 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                                 colr_transform: Option<[f32; 6]>,
                                 colr_clip: Option<Rect>| {
                     let is_skia = skia_iter.next().unwrap_or(false);
+                    let is_cjk = self.source.is_cjk(g.font_id, gid);
                     let key_px = if is_skia {
-                        skia_atlas_px(display_px, g.offset.x, self.source.is_cjk(g.font_id, gid))
+                        skia_atlas_px(display_px, g.offset.x, is_cjk)
                     } else {
-                        bold_atlas_px(px, display_px, self.source.is_cjk(g.font_id, gid))
-                            | italic_key
+                        bold_atlas_px(px, display_px, is_cjk) | italic_key
                     };
                     let Some(entry) = self.atlas.get(g.font_id, gid, key_px) else {
                         // 淘汰掉了：多半是图集装不下这一帧的整个字符集。跳过而不是
@@ -1687,12 +1710,16 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                             match lcd {
                                 Some(order) => GlyphMask::LcdMsdf {
                                     w,
-                                    embolden: effective_embolden(style, g.embolden, display_px),
+                                    embolden: effective_embolden(
+                                        style, g.embolden, display_px, is_cjk,
+                                    ),
                                     order,
                                 },
                                 None => GlyphMask::Msdf {
                                     w,
-                                    embolden: effective_embolden(style, g.embolden, display_px),
+                                    embolden: effective_embolden(
+                                        style, g.embolden, display_px, is_cjk,
+                                    ),
                                 },
                             }
                         },
@@ -2072,14 +2099,22 @@ mod per_glyph_italic_tests {
         set.add(9002, &ci, FontMeta::new("CjkUpright", 400))
             .unwrap();
         let mut stack = TextStack::new(set);
-        let mut style = TextStyle::default();
-        style.font_style = FontStyle::Italic;
+        let style = TextStyle {
+            font_style: FontStyle::Italic,
+            ..Default::default()
+        };
 
         let shaped = stack.shape("A中", &style, None);
         let glyphs: Vec<_> = shaped.lines.iter().flat_map(|l| l.glyphs.iter()).collect();
         assert_eq!(glyphs.len(), 2, "这段文本应当是 A + 中 两个字形");
-        let latin = glyphs.iter().find(|g| g.font_id == 9001).expect("A 应走斜体 face");
-        let cjk = glyphs.iter().find(|g| g.font_id == 9002).expect("中 应走正体 CJK face");
+        let latin = glyphs
+            .iter()
+            .find(|g| g.font_id == 9001)
+            .expect("A 应走斜体 face");
+        let cjk = glyphs
+            .iter()
+            .find(|g| g.font_id == 9002)
+            .expect("中 应走正体 CJK face");
 
         // 先把需要 &self 的查询做完，再借用 &mut stack 画图。
         let latin_is_cjk = stack.source.is_cjk(latin.font_id, latin.glyph_id);
@@ -2094,7 +2129,10 @@ mod per_glyph_italic_tests {
         // 真斜体：只栅格化无 ITALIC_FLAG 的位图（不能再剪切一次）。
         let plain = base(latin_is_cjk);
         assert!(
-            stack.atlas.get(latin.font_id, latin.glyph_id, plain).is_some(),
+            stack
+                .atlas
+                .get(latin.font_id, latin.glyph_id, plain)
+                .is_some(),
             "斜体 face 的字形应按原样命中图集"
         );
         assert!(

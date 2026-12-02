@@ -1,7 +1,0 @@
-Found 88 mutants to test
-ok       Unmutated baseline in 66s build + 68s test
-MISSED   src/paint.rs:307:9: replace <impl PartialEq for RenderSource>::eq -> bool with true in 68s build + 103s test
-MISSED   src/paint.rs:297:9: replace <impl fmt::Debug for RenderSource>::fmt -> fmt::Result with Ok(Default::default()) in 155s build + 106s test
-MISSED   src/paint.rs:307:9: replace <impl PartialEq for RenderSource>::eq -> bool with false in 231s build + 73s test
-MISSED   src/paint.rs:307:33: replace && with || in <impl PartialEq for RenderSource>::eq in 242s build + 63s test
-MISSED   src/paint.rs:307:19: replace == with != in <impl PartialEq for RenderSource>::eq in 158s build + 72s test

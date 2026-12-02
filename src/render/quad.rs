@@ -421,7 +421,11 @@ pub fn expand_indices_with_paths_into(quads: usize, path_tris: usize, out: &mut 
     out.clear();
     // 一次性 `reserve` 到位，免得循环里反复判断容量（那条分支在稳态下永远不成立，
     // 但每次迭代都要判）。上限内 `quads*6 + path_tris*3` 不会溢出 usize。
-    out.reserve(quads.saturating_mul(6).saturating_add(path_tris.saturating_mul(3)));
+    out.reserve(
+        quads
+            .saturating_mul(6)
+            .saturating_add(path_tris.saturating_mul(3)),
+    );
     for q in 0..quads {
         let base = (q * 4) as u16;
         debug_assert!(q.checked_mul(4).is_some_and(|b| b <= u16::MAX as usize));
@@ -432,11 +436,9 @@ pub fn expand_indices_with_paths_into(quads: usize, path_tris: usize, out: &mut 
     let base = (quads * 4) as u16;
     for t in 0..path_tris {
         let offset = (t * 3) as u16;
-        debug_assert!(
-            (base as usize)
-                .checked_add(offset as usize)
-                .is_some_and(|b| b + 2 <= u16::MAX as usize)
-        );
+        debug_assert!((base as usize)
+            .checked_add(offset as usize)
+            .is_some_and(|b| b + 2 <= u16::MAX as usize));
         let b = base + offset;
         out.push(b);
         out.push(b + 1);
@@ -453,10 +455,7 @@ mod index_cap_tests {
     #[test]
     fn below_cap_is_byte_identical() {
         let v = expand_indices(3);
-        assert_eq!(
-            v,
-            [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11]
-        );
+        assert_eq!(v, [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11]);
         let (v, start) = expand_indices_with_paths(2, 2);
         assert_eq!(start, 12);
         assert_eq!(
@@ -490,7 +489,14 @@ mod index_cap_tests {
         assert_eq!(start, 0);
         assert_eq!(v.len(), 21845 * 3);
         assert_eq!(&v[v.len() - 3..], &[65532, 65533, 65534]);
-        assert!(v.iter().all(|i| *i <= u16::MAX));
+        // `max_path_tris` 的末基址是 65532，故实际最大索引是 65534 = u16::MAX - 1。
+        // 这个界比类型上界 `u16::MAX` 更紧：一旦顶点基址/偏移算错写出 65535 或回绕值，
+        // 这里就会失败——原断言对 u16 元素恒真，抓不到任何溢出。
+        const LAST_VALID_INDEX: u16 = u16::MAX - 1;
+        assert!(
+            v.iter().all(|i| *i <= LAST_VALID_INDEX),
+            "路径索引不得越过 65534（u16 回绕前最后一个可用顶点）"
+        );
     }
 }
 
@@ -771,10 +777,15 @@ impl Vertex {
         shape: f32,
     ) -> [Vertex; 4] {
         let (w, h) = (px.0.max(1e-6), px.1.max(1e-6));
-        // **预乘 alpha**：`color` 进到这里是非预乘的（`Color::rgba` 原样存值），
-        // 而整条管线在**预乘空间**里合成。
+        // **sRGB 色彩空间边界**：`color` 进到这里是**线性**的（`Color::rgba`
+        // 原样存值），而渲染目标是**非 sRGB 的 UNORM** —— 混合直接发生在写进去
+        // 的字节上。要复现 CSS 的行为，alpha 乘法必须在 **sRGB 编码空间**里做，
+        // 所以先编码 RGB、再预乘 alpha；截图编码器那边不再做第二次 transfer。
         //
-        // 为什么在这里做，而不是让混合状态去适配非预乘：混合系数表
+        // 顺序不能反：先预乘再编码会让 `oklch(1 0 0 / .13)` 落成一个被 gamma
+        // 抬到 ~101 的字节，而 CSS 在黑底上给的是 0.13×255 ≈ 33。
+        //
+        // 为什么仍然预乘、而不是让混合状态去适配非预乘：混合系数表
         // （[`crate::filter::BlendMode::as_coeff`]）给的是预乘空间的系数
         // （Skia 同样如此）。顶点里若放非预乘颜色，SrcOver 就得用
         // `SRC_ALPHA/INV_SRC_ALPHA`；而一旦要支持 Multiply 这类模式，混合因子就
@@ -783,9 +794,15 @@ impl Vertex {
         // 顺带把 E4.4/E4.5 的路铺好：模糊 / 投影的离屏合成**必须**在预乘空间里做，
         // 否则半透明区域模糊后边缘发暗（预乘 alpha 的经典坑）。
         //
-        // `a == 1` 时是恒等，所以绝大多数不透明图元的顶点一个字节都没变。
+        // `a == 1` 时预乘是恒等；编码对不透明色则恰好替代了原先截图时的那一次，
+        // 所以不透明图元的最终像素字节不变。
         let ca = color[3];
-        let color = [color[0] * ca, color[1] * ca, color[2] * ca, ca];
+        let rgb = [
+            crate::core::encode_srgb_channel(color[0]),
+            crate::core::encode_srgb_channel(color[1]),
+            crate::core::encode_srgb_channel(color[2]),
+        ];
+        let color = [rgb[0] * ca, rgb[1] * ca, rgb[2] * ca, ca];
         // `sdf` 类别需要 AA 余量；字形与图像自带边缘，不扩（扩了会把 uv 拉出图块）。
         //
         // 字形位图的抗锯齿是**烘进 alpha 里**的（`ab_glyph` 栅格化时就算好了），
@@ -859,9 +876,15 @@ impl Vertex {
     /// 不扩几何、不算距离场：三角化后的多边形没有解析距离，边缘 AA 靠 **MSAA**。
     /// 这与 `crate::geom` 的设计约定一致。
     pub fn path(position: [f32; 2], color: [f32; 4]) -> Vertex {
-        // 与 [`Self::quad`] 同一个理由：顶点色在**预乘空间**里，见那里的说明。
+        // 与 [`Self::quad`] 同一个理由：先编码到 sRGB，再在 sRGB 空间里预乘 alpha。
+        // 这是**另一份**实现，改 `quad` 时漏掉这里会让多边形在半透明下偏亮。
         let ca = color[3];
-        let color = [color[0] * ca, color[1] * ca, color[2] * ca, ca];
+        let rgb = [
+            crate::core::encode_srgb_channel(color[0]),
+            crate::core::encode_srgb_channel(color[1]),
+            crate::core::encode_srgb_channel(color[2]),
+        ];
+        let color = [rgb[0] * ca, rgb[1] * ca, rgb[2] * ca, ca];
         Vertex {
             position,
             local: [0.0; 2],
@@ -2262,7 +2285,7 @@ mod stress_tests;
 #[path = "../../tests/unit/render/quad_tests.rs"]
 mod tests;
 
-/// 顶点色必须是**预乘**的：rgb 已经乘过自己的 alpha。
+/// 顶点色必须是**先编码到 sRGB、再预乘 alpha** 的：rgb 已经乘过自己的 alpha。
 ///
 /// # 为什么这条必须有测试
 ///
@@ -2270,21 +2293,23 @@ mod tests;
 /// "预乘了" 与 "没预乘" 在全部现有断言下**完全一样**。真正暴露问题的是
 /// 半透明：GPU 上会双重预乘，整片偏暗，而几何、alpha、计数器全部正常。
 ///
-/// 也就是说：这条不测，E4.1 的混合因子表就是建在一个没人验证过的不变量上。
+/// 色彩空间也一样：不透明色在两种顺序下只是「在顶点编码」与「在截图编码」，
+/// 落盘字节相同；只有半透明色能区分 —— 所以两条不变量都在这里钉死。
 #[test]
-fn vertex_color_is_premultiplied() {
+fn vertex_color_is_premultiplied_in_srgb_space() {
     let q = Vertex::from_rect(
         Rect::new(0.0, 0.0, 10.0, 10.0),
         (100.0, 100.0),
         [0.4, 0.2, 0.8, 0.5],
         [0.0, 0.0],
     );
+    // 0.4/0.2/0.8 先编码到 sRGB ≈ 0.665185/0.484529/0.906332，再 ×0.5。
     for v in &q {
         assert!(
-            (v.color[0] - 0.2).abs() < 1e-6
-                && (v.color[1] - 0.1).abs() < 1e-6
-                && (v.color[2] - 0.4).abs() < 1e-6,
-            "rgb 必须已乘 alpha（0.4/0.2/0.8 × 0.5 = 0.2/0.1/0.4），实得 {:?}",
+            (v.color[0] - 0.332_592_5).abs() < 1e-6
+                && (v.color[1] - 0.242_264_6).abs() < 1e-6
+                && (v.color[2] - 0.453_165_9).abs() < 1e-6,
+            "rgb 必须先在 sRGB 空间编码再乘 alpha，实得 {:?}",
             v.color
         );
         assert!(
@@ -2293,24 +2318,58 @@ fn vertex_color_is_premultiplied() {
             v.color
         );
     }
-    // 不透明时必须是恒等，否则这一层会把所有不透明图元也改掉。
+    // 不透明时预乘是恒等，但**编码不是**：原先由截图编码器做的那一次 transfer
+    // 现在必须在顶点完成，否则去掉截图编码后所有不透明色都会偏暗。
     let o = Vertex::from_rect(
         Rect::new(0.0, 0.0, 10.0, 10.0),
         (100.0, 100.0),
         [0.4, 0.2, 0.8, 1.0],
         [0.0, 0.0],
     );
-    assert!((o[0].color[0] - 0.4).abs() < 1e-6, "a=1 时 rgb 不变");
+    assert!(
+        (o[0].color[0] - 0.665_185_1).abs() < 1e-6
+            && (o[0].color[1] - 0.484_529_2).abs() < 1e-6
+            && (o[0].color[2] - 0.906_331_8).abs() < 1e-6,
+        "a=1 时预乘不变、但 RGB 必须已编码到 sRGB，实得 {:?}",
+        o[0].color
+    );
 }
 
-/// [`Vertex::path`] 也必须预乘 —— 它不走 [`Vertex::quad`]，是**另一份**实现。
+/// [`Vertex::path`] 也必须走同一条边界 —— 它不走 [`Vertex::quad`]，是**另一份**实现。
 #[test]
-fn path_vertex_color_is_premultiplied() {
+fn path_vertex_color_is_premultiplied_in_srgb_space() {
     let v = Vertex::path([0.0, 0.0], [0.4, 0.2, 0.8, 0.5]);
-    assert!((v.color[0] - 0.2).abs() < 1e-6, "实得 {:?}", v.color);
-    assert!((v.color[1] - 0.1).abs() < 1e-6);
-    assert!((v.color[2] - 0.4).abs() < 1e-6);
+    assert!(
+        (v.color[0] - 0.332_592_5).abs() < 1e-6,
+        "实得 {:?}",
+        v.color
+    );
+    assert!((v.color[1] - 0.242_264_6).abs() < 1e-6);
+    assert!((v.color[2] - 0.453_165_9).abs() < 1e-6);
     assert!((v.color[3] - 0.5).abs() < 1e-6);
+}
+
+/// D1 回归：`oklch(1 0 0 / 0.13)` 在 core 里就是 `rgba(1,1,1,0.13)`
+/// （白在两种空间都是 1）。它在黑底上必须落在 **sRGB 空间**的 33，
+/// 而不是「线性预乘 + 截图再编码」那条旧路径给出的 101。
+#[test]
+fn translucent_white_composites_in_srgb_space() {
+    let q = Vertex::from_rect(
+        Rect::new(0.0, 0.0, 10.0, 10.0),
+        (100.0, 100.0),
+        [1.0, 1.0, 1.0, 0.13],
+        [0.0, 0.0],
+    );
+    let p = Vertex::path([0.0, 0.0], [1.0, 1.0, 1.0, 0.13]);
+    // UNORM 目标：编码后预乘、与黑底 SrcOver 得到 0.13，读回即 33。
+    for c in [q[0].color, p.color] {
+        let byte = (c[0] * 255.0).round() as u8;
+        assert_eq!(byte, 33, "sRGB 空间合成应得 33，实得 {byte}");
+    }
+    // 旧错误路径：线性 0.13 读出 33 后，截图编码器再 gamma 一次 → 101。
+    let old_wrong = (0.13f32.powf(1.0 / 2.2) * 255.0).round() as u8;
+    assert_eq!(old_wrong, 101, "参照：旧错误路径的字节");
+    assert_ne!((q[0].color[0] * 255.0).round() as u8, old_wrong);
 }
 
 /// `kind` 落在着色器划定的**哪个分支** —— 也就是"这块像素会被画成什么"。

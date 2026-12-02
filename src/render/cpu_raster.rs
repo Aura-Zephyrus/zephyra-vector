@@ -927,12 +927,12 @@ mod contrast_and_skia_tests {
         canvas.quad(&q, Some(&atlas));
 
         // 画布存线性字节，解码回 sRGB 编码字节再与 Skia 整数结果比对。
-        let got_encoded = (linear_to_srgb(canvas.pixels[(4 * 8 + 4) * 4] as f32 / 255.0) * 255.0)
-            .round() as u8;
+        let got_encoded =
+            (linear_to_srgb(canvas.pixels[(4 * 8 + 4) * 4] as f32 / 255.0) * 255.0).round() as u8;
         let scales = skia_lcd16_scales([0.5, 0.5, 0.5], 255);
         let expected = skia_blend_32(255, 0, scales[0]);
         assert!(
-            (got_encoded as i32 - expected as i32).abs() <= 1,
+            (got_encoded as i32 - expected).abs() <= 1,
             "mode 7 应走 Skia 整数 blit（实得 {got_encoded}，期望 {expected}）"
         );
         assert_ne!(

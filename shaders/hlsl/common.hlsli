@@ -56,6 +56,9 @@ struct VSIn {
     float2 position  : TEXCOORD0;   // 占 0,1
     float2 local     : TEXCOORD2;   // 占 2,3
     float2 uv        : TEXCOORD4;   // 占 4,5
+    // D1 色彩空间契约：`color` 由 `quad::Vertex::quad` / `path` 写入，
+    // RGB **已编码到 sRGB 并预乘 alpha**。后缓冲是 UNORM（非 *_SRGB），
+    // 所以混合与读回都在 sRGB 空间；截图编码器不得再做一次 transfer。
     float4 color     : COLOR0;
     float2 corner    : TEXCOORD6;   // 占 6,7  x=圆角半径 y=描边宽度
     // 四边形的半宽半高。四个顶点填**同一个**值，插值后仍是它 —— 这是把一个
@@ -74,6 +77,8 @@ struct VSOut {
     float4 clip   : SV_Position;
     float2 local  : TEXCOORD0;
     float2 uv     : TEXCOORD1;
+    // 同上：VS 原样插值这个 **sRGB 编码 + 预乘** 的颜色；所有 PS 变体
+    // （PSMain / PSBlurH / PSComposite / PS*Nv12 / …）共享同一契约。
     float4 color  : COLOR0;
     float2 corner : TEXCOORD2;
     // 整个四边形要么全是一类要么全不是：逐片元插值会在四边形内部产生中间值，

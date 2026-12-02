@@ -22,8 +22,12 @@ fn apply_text_contrast3(a: vec3f, src: vec3f) -> vec3f {
     let c = TEXT_CONTRAST * lin_dst;
     return a + (vec3f(1.0) - a) * c * a;
 }
+// D1：`src` 是顶点色反解出的 **sRGB 编码**文字色（截图端不再编码），
+// 这里的 srgb_to_linear 是唯一一次解码；不要再额外抬 gamma，否则小字发白糊。
 fn gamma_correct_coverage(a: f32, src: f32) -> f32 {
-    let dst = 1.0 - src;
+    // D1-DST：与 HLSL 同 —— 深色主题 UNORM 目标的实际背景是黑，不能拿 1-src
+    // 当背景（灰字会偏暗约 18%）。白字时两者都是 0，行为不变。
+    let dst = 0.0;
     let denom = 2.0 * src - 1.0;
     if (abs(denom) < 0.05) { return a; }
     let lin_s = srgb_to_linear(src);
@@ -178,7 +182,8 @@ fn shade_source(i: VsOut, nv12: bool) -> vec4f {
         // 偏窄（锯齿）；fwidth 自适应。导数必须在分支外求（uniform 控制流）。
         let s_msdf = max(min(texel.r, texel.g), min(max(texel.r, texel.g), texel.b));
         // 与 HLSL 一致：用排版端按 AA_BAND 算出的整档 w 作过渡带下限。
-        let aa = max(clamp(0.25 * fwidth(s_msdf), 0.00001, 0.5), w * 1.0);
+        // D1：与 HLSL 同一处封顶 —— 13px 的 w≈0.46 不再占满整条 SDF 过渡带。
+        let aa = max(clamp(0.25 * fwidth(s_msdf), 0.00001, 0.5), min(w, 0.25));
 
         if (mode < 0.5) {
             coverage = texel.a;

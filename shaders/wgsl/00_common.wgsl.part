@@ -33,6 +33,8 @@ struct VsIn {
     @location(0) position: vec2f,
     @location(1) local: vec2f,
     @location(2) uv: vec2f,
+    /// D1 色彩空间契约：RGB **已编码到 sRGB 并预乘 alpha**（与 HLSL 的
+    /// `common.hlsli` 逐项对应）。UNORM 目标上直接混合，宿主截图不再编码。
     @location(3) color: vec4f,
     /// x = 圆角半径（DIP），y = 描边宽度（DIP）；模糊 pass 里是 (方向, σ)。
     @location(4) corner: vec2f,
@@ -48,6 +50,7 @@ struct VsOut {
     @builtin(position) clip: vec4f,
     @location(0) local: vec2f,
     @location(1) uv: vec2f,
+    /// 同 VsIn：插值的始终是 sRGB 编码 + 预乘色；所有片元入口共用此契约。
     @location(2) color: vec4f,
     @location(3) corner: vec2f,
     /// `@interpolate(flat)` 对应 HLSL 的 `nointerpolation`。

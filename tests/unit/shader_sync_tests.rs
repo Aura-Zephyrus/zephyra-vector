@@ -156,6 +156,17 @@ fn text_sharpness_tuning_is_pinned() {
         "WGSL 的 TEXT_CONTRAST / linDst 衰减与 HLSL 不一致"
     );
 
+    // D1 小字 AA：13px 时排版端给的 w≈0.46，若整档当 smoothstep 半宽下限
+    // 会把字腔填实、笔画打碎（灰块症状）。两方言都把这条下限封顶到 0.25。
+    assert!(
+        hlsl.contains("aa = max(aa, min(w, 0.25));"),
+        "HLSL 的小字 AA 下限必须封顶到 0.25"
+    );
+    assert!(
+        wgsl.contains("min(w, 0.25)"),
+        "WGSL 的小字 AA 下限必须与 HLSL 一致"
+    );
+
     // 4x 子样本覆盖率（Skia SkScalerContext.cpp:625）：HLSL/WGSL 必须都有。
     assert!(
         hlsl.contains("float msdf_coverage_4x(") && hlsl.contains("coverage = msdf_coverage_4x("),
@@ -165,6 +176,65 @@ fn text_sharpness_tuning_is_pinned() {
         wgsl.contains("fn msdf_coverage_4x(") && wgsl.contains("coverage = msdf_coverage_4x("),
         "WGSL 缺少 4x 子样本覆盖率平滑"
     );
+}
+
+/// D1：非可分离混合（Hue/Saturation/Color/Luminosity）的 Lum/SetLum 在 CSS
+/// Compositing 规范里就是按 sRGB 编码值、用 0.3/0.59/0.11 权重计算的。
+/// D1 把 UNORM 目标上的 Cs/Cd 变成 sRGB 编码后，这条路径反而是与 CSS 对齐的；
+/// 改成线性会偏离规范。这里只钉住系数，禁止误"修正"。
+#[test]
+fn blend_luminosity_stays_css_srgb() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders");
+    let hlsl = std::fs::read_to_string(dir.join("hlsl").join("blend.hlsli")).expect("读 HLSL 失败");
+    assert!(
+        hlsl.contains("float Lum(float3 c) { return dot(c, float3(0.3, 0.59, 0.11)); }"),
+        "CSS 的 Lum 权重必须是 0.3/0.59/0.11，且输入是 sRGB 编码值"
+    );
+    for name in ["BHue", "BSaturation", "BColorMode", "BLuminosity"] {
+        assert!(hlsl.contains(name), "缺少非可分离混合入口 {name}");
+    }
+}
+
+/// D1-DST：gamma 覆盖校正的输入背景必须取实际 UNORM 底色（深色主题为黑），
+/// 不能沿用 Skia 的 `1-src` CanonicalColor 近似。两方言都要带这一条标记，
+/// 并用 CPU 镜像核对白字不变、灰字覆盖率回到 0.728。
+#[test]
+fn gray_text_coverage_uses_actual_black_background() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders");
+    let hlsl = std::fs::read_to_string(dir.join("hlsl").join("shade.hlsli")).expect("读 HLSL 失败");
+    let wgsl = crate::shaders::wgsl_source();
+    assert!(hlsl.contains("D1-DST"), "HLSL 缺少背景契约说明");
+    assert!(
+        hlsl.contains("float dst = 0.0f;"),
+        "HLSL 仍用 1-src 近似背景"
+    );
+    assert!(wgsl.contains("D1-DST"), "WGSL 缺少背景契约说明");
+    assert!(wgsl.contains("let dst = 0.0;"), "WGSL 仍用 1-src 近似背景");
+
+    let srgb_to_linear = |c: f32| {
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let linear_to_srgb = |c: f32| {
+        if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    let coverage = |a: f32, src: f32| linear_to_srgb(srgb_to_linear(src) * a) / src;
+    // 白字：新的 dst=0 与旧的 1-src 完全一致，不能改坏已经正确的 hero 像素。
+    assert!(
+        (coverage(0.5, 1.0) - linear_to_srgb(0.5)).abs() < 1e-6,
+        "白字覆盖率必须保持 encode(a)"
+    );
+    // 灰字 0.66 @ a=0.5：旧近似 0.597，正确值 0.728。
+    let gray = coverage(0.5, 0.66);
+    assert!((gray - 0.728_25).abs() < 1e-4, "gray coverage={gray}");
+    assert!(gray > 0.70, "灰字不得再被旧 CanonicalColor 近似压暗");
 }
 
 fn assert_bytes_equal(expected: &PathBuf, actual: &PathBuf, name: &str) {

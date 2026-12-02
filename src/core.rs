@@ -260,6 +260,39 @@ impl Color {
     }
 }
 
+/// 线性通道 → sRGB 编码通道。写入**非 sRGB UNORM** 表面之前必须走这里。
+///
+/// [`Color`] 在本库内一律保持线性；但宿主的渲染目标是 UNORM，混合直接发生在
+/// 写进去的字节上。要让 alpha 合成与 CSS 一样在 **sRGB 编码空间**进行，编码
+/// 必须发生在**预乘 alpha 之前** —— 见 `render::quad::Vertex::quad` 的契约。
+///
+/// 传输函数与着色器的 `srgb_to_linear` / `linear_to_srgb` **逐值互逆**
+/// （`shaders/hlsl/shade.hlsli:26-28` 的分段 sRGB 曲线：`c*12.92` /
+/// `1.055*c^(1/2.4)-0.055`）。旧的 `x^(1/2.2)` 近似与着色器往返有约 2% 误差，
+/// 在顶点编码后会被固化到 UNORM 字节里。
+pub fn encode_srgb_channel(linear: f32) -> f32 {
+    let c = linear.clamp(0.0, 1.0);
+    // f32 下 `1.055 - 0.055` 会得到 0.99999994；白必须逐值保持 1.0。
+    if c >= 1.0 {
+        return 1.0;
+    }
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// `encode_srgb_channel` 的逆：着色器里的 `srgb_to_linear` 的 CPU 镜像。
+pub fn decode_srgb_channel(encoded: f32) -> f32 {
+    let c = encoded.clamp(0.0, 1.0);
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 /// 矩形（左上角 + 尺寸）。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Rect {

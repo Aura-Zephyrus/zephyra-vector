@@ -110,14 +110,16 @@ impl PixelRead {
 
 /// 把 [`PixelRead`] 写成 24 位 BMP。
 ///
-/// # 参数 `encode_srgb` —— 诊断时通常要 `true`
+/// # 参数 `encode_srgb` —— 生产截图必须传 `false`
 ///
-/// 后缓冲是**非** sRGB 的（我们没建 `DXGI_FORMAT_*_SRGB`，清屏与混合都在线性值
-/// 上做）。而 BMP/PNG 阅读器把 8 位通道**当作 sRGB** 直接显示，于是线性 0.06 的
-/// 深色背景会按 0.06 的 sRGB 显示 —— **远比实际更暗**。
+/// 后缓冲是**非** sRGB 的（我们没建 `DXGI_FORMAT_*_SRGB`）。自 D1 修复起，
+/// 写入后缓冲的颜色**已经**在 `quad::Vertex::quad` / `path` 里编码到 sRGB，
+/// alpha 也在 sRGB 空间完成预乘与混合 —— 读回字节就是最终显示值。
+/// 这里再编码一次会把半透明色抬高（白 13% 从 33 变成 101），并把不透明色
+/// 双重 gamma。调试桥的三个宿主调用点都传 `false`。
 ///
-/// 本项目深色主题的 `surface` 是 `rgb(0.063, 0.071, 0.078)`（线性），编码成 sRGB
-/// 后约 `0x2A` —— 深灰，在看图工具里一眼可辨。传 `false` 可核对原始数值。
+/// `true` 只保留给**诊断**：核对旧的「线性字节」历史数据，或读回尚未迁移的
+/// 目标。线性 0.06 的深色值用 `true` 会显示成约 `0x2A` —— 深灰，一眼可辨。
 ///
 /// # 两个必须做对的细节
 ///
@@ -217,10 +219,12 @@ pub fn bmp_bytes(px: &PixelRead, encode_srgb: bool) -> Vec<u8> {
 #[path = "../../tests/unit/render/pixels_channel_order_tests.rs"]
 mod channel_order_tests;
 
-/// 线性 [0,1] → sRGB [0,255]。
+/// 线性字节 → sRGB 字节，直接复用 [`crate::core::encode_srgb_channel`] 的
+/// 分段传输函数（与着色器互逆）；仅用于诊断性 `encode_srgb=true`。
 fn enc(linear: u8) -> u8 {
-    let l = linear as f32 / 255.0;
-    (l.powf(1.0 / 2.2) * 255.0).round().clamp(0.0, 255.0) as u8
+    (crate::core::encode_srgb_channel(linear as f32 / 255.0) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 /// 线性 `0..1` → sRGB 8 位通道。
@@ -229,7 +233,11 @@ fn enc(linear: u8) -> u8 {
 /// 而不是它的线性数值 —— 深色主题的线性 0.06 显示出来是 `0x2A`，拿线性值去
 /// 比对会以为"没清"。
 pub fn srgb_bytes(c: crate::core::Color) -> [u8; 3] {
-    let f = |v: f32| -> u8 { (v.powf(1.0 / 2.2) * 255.0).round().clamp(0.0, 255.0) as u8 };
+    let f = |v: f32| -> u8 {
+        (crate::core::encode_srgb_channel(v) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     [f(c.r), f(c.g), f(c.b)]
 }
 

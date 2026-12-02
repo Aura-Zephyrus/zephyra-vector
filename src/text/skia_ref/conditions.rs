@@ -2,12 +2,13 @@
 
 /// Font bytes used by the gallery AND by the old "S1" Edge reference.
 ///
-/// Verified byte-identical at four paths:
-/// `zephyra-gallery/fonts/MiSans-Regular.ttf`,
-/// `tmp/text-compare/MiSans-Regular.ttf`,
-/// `gallery-verify/fonts/MiSans-Regular.ttf`,
-/// `zephyra-probes/text/text-lab/fonts/MiSans-Regular.ttf`.
-pub const FONT_PATH: &str = r"E:\zephyra-workspace\zephyra-gallery\fonts\MiSans-Regular.ttf";
+/// The original gallery asset path (`zephyra-gallery/fonts/MiSans-Regular.ttf`) no
+/// longer exists in this workspace; the fixture now points at the byte-identical
+/// copy vendored into this crate. SHA-256 of these bytes (see `FONT_SHA256`) was
+/// verified to match the original at `tmp/text-compare/` and
+/// `zephyra-probes/text/text-lab/fonts/` before repointing.
+pub const FONT_PATH: &str =
+    r"E:\zephyra-workspace\zephyra-vector\tests\fixtures\MiSans-Regular.ttf";
 pub const FONT_SHA256: &str = "6AA32DED55E110A95BE10080E0C322F2382681CD581C5CBB24F4FD4CE96FBB08";
 
 /// `SK_GAMMA_EXPONENT = 0.0f` (sRGB), `E:\example\skia\include\core\SkTypes.h:84-86`.
