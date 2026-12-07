@@ -120,3 +120,72 @@ fn a_broken_icon_panics_rather_than_vanishing() {
     ));
     let _ = set.get("broken");
 }
+
+// ============================== package merge ==============================
+
+#[test]
+fn merge_appends_package_icons_without_touching_existing_entries() {
+    let base = IconSet::with_builtin().with("mine", IconSource::Path("M0 0L24 0L24 24Z"));
+    let pkg = IconSet::new().with("pack-only", IconSource::Path("M0 0L1 0L1 1Z"));
+    let merged = base
+        .merge(&pkg, "zephyra.demo-controls")
+        .expect("no collision here");
+    let names = merged.names();
+    assert!(names.contains(&"pack-only"), "package icon must land");
+    assert!(names.contains(&"mine"), "app's own icon must survive");
+    assert!(names.contains(&"menu"), "framework builtin must survive");
+}
+
+#[test]
+fn merge_rejects_duplicate_names_and_names_both_owners() {
+    let base = IconSet::with_builtin();
+    let pack_a = IconSet::new().with("menu", IconSource::Path("M0 0L2 0L2 2Z"));
+    let err = match base.merge(&pack_a, "zephyra.pack-a") {
+        Ok(_) => panic!("a package redefining a framework glyph must fail loudly"),
+        Err(e) => e,
+    };
+    assert_eq!(err.name, "menu");
+    assert_eq!(err.existing, "", "framework entry is untagged");
+    assert_eq!(err.incoming, "zephyra.pack-a");
+    let text = err.to_string();
+    assert!(
+        text.contains("framework/app") && text.contains("zephyra.pack-a"),
+        "the message must name both sides: {text}"
+    );
+}
+
+#[test]
+fn merge_between_two_packages_names_the_earlier_package() {
+    let pack_a = IconSet::new().with("shared", IconSource::Path("M0 0L1 0L1 1Z"));
+    let pack_b = IconSet::new().with("shared", IconSource::Path("M0 0L2 0L2 2Z"));
+    let set = IconSet::new()
+        .merge(&pack_a, "zephyra.pack-a")
+        .expect("first merge is clean");
+    let err = match set.merge(&pack_b, "zephyra.pack-b") {
+        Ok(_) => panic!("two packages owning one name must fail"),
+        Err(e) => e,
+    };
+    assert_eq!(err.existing, "zephyra.pack-a");
+    assert_eq!(err.incoming, "zephyra.pack-b");
+}
+
+#[test]
+fn merging_the_same_package_twice_is_a_collision_not_a_silent_duplicate() {
+    let pkg = IconSet::new().with("twice", IconSource::Path("M0 0L1 0L1 1Z"));
+    let set = IconSet::new()
+        .merge(&pkg, "zephyra.pack-a")
+        .expect("first merge");
+    assert!(
+        set.merge(&pkg, "zephyra.pack-a").is_err(),
+        "double registration of one package is a bug, not an idempotent retry"
+    );
+}
+
+#[test]
+fn with_still_lets_the_app_override_a_framework_glyph() {
+    // The asymmetry is deliberate: `with` is one person editing one table
+    // (override = intent), `merge` is two packages meeting (later-wins = the
+    // wrong icon renders and nobody notices). This test pins the `with` half.
+    let set = IconSet::with_builtin().with("menu", IconSource::Path("M0 0L1 0L1 1Z"));
+    assert_eq!(set.names().iter().filter(|n| **n == "menu").count(), 1);
+}

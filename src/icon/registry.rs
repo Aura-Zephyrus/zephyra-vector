@@ -74,11 +74,57 @@ impl IconSource {
 ///
 /// 把 `&'static self` 写进签名，这条不变量就从"文档里的叮嘱"变成了编译期事实。
 pub struct IconSet {
-    entries: Vec<(&'static str, IconSource)>,
+    /// `(名字, 源, 属主)`。属主 `""` = 框架/应用自己；外部控件包合并时带上它的
+    /// `ExtensionId`，撞名的报错信息靠它才能说清"谁和谁撞了"。
+    entries: Vec<(&'static str, IconSource, &'static str)>,
     parsed: OnceLock<HashMap<&'static str, Icon>>,
     /// 三角化结果缓存。见 [`GeometryCache`]。
     geometry: GeometryCache,
 }
+
+/// 属主缺省值：框架/应用自己登记的条目。
+const OWNER_NONE: &str = "";
+
+/// 合并撞名（外部控件包接入的硬错误）。
+///
+/// # 为什么不学 [`IconSet::with`] 的 later-wins
+///
+/// `with` 的覆盖语义是给"应用覆盖框架自带字形"用的——那是**一个人**在改**一个**
+/// 注册表，覆盖即意图。外部控件包合并不满足这个前提：两个包各自带一个 `menu`，
+/// 后者静默胜出的后果是"某个包的图标显示成另一个包的形状"，而两边都以为
+/// 自己赢了。所以包合并必须**显式失败**，且报错要带两个属主名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IconCollision {
+    /// 撞名的图标名。
+    pub name: &'static str,
+    /// 已在集合里的那份的属主（`""` = 框架/应用自己，见模块内的 `OWNER_NONE`）。
+    pub existing: &'static str,
+    /// 正被合入的这一份的属主（`merge` 的 `incoming_owner` 实参）。
+    pub incoming: &'static str,
+}
+
+/// 报错里的属主标签：空属主 = 框架/应用自己。
+fn owner_label(owner: &str) -> &str {
+    if owner.is_empty() {
+        "framework/app"
+    } else {
+        owner
+    }
+}
+
+impl std::fmt::Display for IconCollision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "icon '{}' is registered twice: already by '{}', incoming from '{}'",
+            self.name,
+            owner_label(self.existing),
+            owner_label(self.incoming)
+        )
+    }
+}
+
+impl std::error::Error for IconCollision {}
 
 /// 三角化结果的缓存键。
 ///
@@ -255,12 +301,42 @@ impl IconSet {
     /// 同一个名字重复登记时**后者覆盖前者**——而不是取第一个。那样更符合
     /// "追加覆盖"的直觉，也让应用可以覆盖框架自带的字形（比如换个更符合
     /// 品牌规范的 `menu`）而不必先删。
+    ///
+    /// ⚠ 这条覆盖语义只服务"框架/应用自己改自己"。**外部控件包**合进来必须走
+    /// [`IconSet::merge`]——见 [`IconCollision`] 上关于 later-wins 为什么不适用于
+    /// 包合并的说明。
     pub fn with(mut self, name: &'static str, source: IconSource) -> Self {
-        match self.entries.iter_mut().find(|(n, _)| *n == name) {
+        match self.entries.iter_mut().find(|(n, _, _)| *n == name) {
             Some(slot) => slot.1 = source,
-            None => self.entries.push((name, source)),
+            None => self.entries.push((name, source, OWNER_NONE)),
         }
         self
+    }
+
+    /// 把一个**外部控件包**的图标集合合进来；撞名直接返回 [`IconCollision`]。
+    ///
+    /// `incoming_owner` 是属主名（约定用包的 `ExtensionId`，如
+    /// `zephyra.demo-controls`）：它同时用于给合入的条目打标签，以及撞名时报错。
+    /// 换言之，**调用点一次性说清"这批图标是谁带来的"**——不需要包在建自己的
+    /// 集合时先打标签，那会让"谁合入"与"谁命名"两个事实分居两处。
+    ///
+    /// 合并不改变已登记条目：既有名字一个字都不动，新名字按 `other` 的顺序追加。
+    pub fn merge(
+        mut self,
+        other: &IconSet,
+        incoming_owner: &'static str,
+    ) -> Result<Self, IconCollision> {
+        for (name, source, _) in &other.entries {
+            if let Some((_, _, existing)) = self.entries.iter().find(|(n, _, _)| n == name) {
+                return Err(IconCollision {
+                    name,
+                    existing,
+                    incoming: incoming_owner,
+                });
+            }
+            self.entries.push((name, *source, incoming_owner));
+        }
+        Ok(self)
     }
 
     /// 固化：此刻解析全部登记项。
@@ -276,7 +352,7 @@ impl IconSet {
     /// 给"我要哪些图标"的校验用：某个名字不在这里，就说明它没被登记，
     /// 渲染时会静默变成空白——那是最难查的一类问题。
     pub fn names(&self) -> Vec<&'static str> {
-        self.entries.iter().map(|(n, _)| *n).collect()
+        self.entries.iter().map(|(n, _, _)| *n).collect()
     }
 
     /// 按名字取图标；未知名字回落到 [`Icon::EMPTY`]。
@@ -287,7 +363,7 @@ impl IconSet {
 
     fn build(&self) -> HashMap<&'static str, Icon> {
         let mut map = HashMap::with_capacity(self.entries.len());
-        for (name, source) in &self.entries {
+        for (name, source, _) in &self.entries {
             match source.parse() {
                 Ok(icon) => {
                     map.insert(*name, icon);

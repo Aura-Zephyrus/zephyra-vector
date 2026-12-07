@@ -32,7 +32,7 @@ mod registry;
 pub mod svg;
 
 pub use path::{parse_path_data, ParseError};
-pub use registry::{IconSet, IconSource};
+pub use registry::{IconCollision, IconSet, IconSource};
 pub use svg::{parse_svg, SvgError};
 
 /// 一条已展平的路径指令。曲线只保留三次/二次贝塞尔两种形式，弧已离线展开。
