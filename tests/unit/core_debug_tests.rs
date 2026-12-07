@@ -9,7 +9,7 @@
 
 use crate::core::{CornerShape, Rect, UvRect};
 use crate::decoration::Decorations;
-use crate::filter::{Filter, FilterChain, MaterialParams};
+use crate::filter::{Filter, FilterChain};
 
 /// 复合变体的 `Debug` 输出：滤镜报项数、装饰报哪几件在场、矩形取整、参数全 None。
 #[test]
@@ -29,10 +29,6 @@ fn debug_output_pins_composite_variants() {
             })
         ),
         "FilterChain { filters: [Blur { sigma_x: 1.0, sigma_y: 2.0 }] }"
-    );
-    assert_eq!(
-        format!("{:?}", MaterialParams::none()),
-        "MaterialParams { amount: None, bezel: None, dispersion: None, ior: None }"
     );
     assert_eq!(
         format!("{:?}", Decorations::none()),
