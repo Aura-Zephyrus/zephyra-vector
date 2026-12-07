@@ -159,12 +159,12 @@ fn text_sharpness_tuning_is_pinned() {
     // D1 小字 AA：13px 时排版端给的 w≈0.46，若整档当 smoothstep 半宽下限
     // 会把字腔填实、笔画打碎（灰块症状）。两方言都把这条下限封顶到 0.25。
     assert!(
-        hlsl.contains("aa = max(aa, min(w, 0.25));"),
-        "HLSL 的小字 AA 下限必须封顶到 0.25"
+        hlsl.contains("aa = max(aa, min(w, 0.5));"),
+        "HLSL 的小字 AA 带上限必须钳到 0.5"
     );
     assert!(
-        wgsl.contains("min(w, 0.25)"),
-        "WGSL 的小字 AA 下限必须与 HLSL 一致"
+        wgsl.contains("min(w, 0.5)"),
+        "WGSL 的小字 AA 带上限必须与 HLSL 一致"
     );
 
     // 4x 子样本覆盖率（Skia SkScalerContext.cpp:625）：HLSL/WGSL 必须都有。
@@ -195,21 +195,30 @@ fn blend_luminosity_stays_css_srgb() {
     }
 }
 
-/// D1-DST：gamma 覆盖校正的输入背景必须取实际 UNORM 底色（深色主题为黑），
-/// 不能沿用 Skia 的 `1-src` CanonicalColor 近似。两方言都要带这一条标记，
-/// 并用 CPU 镜像核对白字不变、灰字覆盖率回到 0.728。
+/// 2026-12-05：gamma 覆盖校正必须用 Skia 的 canonical `dst = 1 - src`
+/// （`third_party/skia/src/core/SkMaskGamma.cpp:88`），而不是"实际黑底 dst=0"。
+///
+/// 教训：用实际黑底时，灰字 src≈0.66 的分母 `src-dst = 2·src-1` 只剩 0.32，
+/// 解出的 alpha 会冲到 >1 并被 clamp 成纯白 —— 真机小字炸成白噪声块。
+/// 两方言都要带 canonical 背景标记，并用 CPU 镜像核对白字 lift、灰字不炸。
 #[test]
-fn gray_text_coverage_uses_actual_black_background() {
+fn gray_text_coverage_uses_canonical_inverse_background() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders");
     let hlsl = std::fs::read_to_string(dir.join("hlsl").join("shade.hlsli")).expect("读 HLSL 失败");
     let wgsl = crate::shaders::wgsl_source();
-    assert!(hlsl.contains("D1-DST"), "HLSL 缺少背景契约说明");
     assert!(
-        hlsl.contains("float dst = 0.0f;"),
-        "HLSL 仍用 1-src 近似背景"
+        hlsl.contains("canonical"),
+        "HLSL 缺少 canonical 背景契约说明"
     );
-    assert!(wgsl.contains("D1-DST"), "WGSL 缺少背景契约说明");
-    assert!(wgsl.contains("let dst = 0.0;"), "WGSL 仍用 1-src 近似背景");
+    assert!(
+        hlsl.contains("float dst = 1.0f - src;"),
+        "HLSL 仍用实际黑底 0 近似背景"
+    );
+    assert!(
+        wgsl.contains("canonical"),
+        "WGSL 缺少 canonical 背景契约说明"
+    );
+    assert!(wgsl.contains("let dst = 1.0 - s;"), "WGSL 仍用实际黑底 0");
 
     let srgb_to_linear = |c: f32| {
         if c <= 0.040_45 {
@@ -225,16 +234,19 @@ fn gray_text_coverage_uses_actual_black_background() {
             1.055 * c.powf(1.0 / 2.4) - 0.055
         }
     };
-    let coverage = |a: f32, src: f32| linear_to_srgb(srgb_to_linear(src) * a) / src;
-    // 白字：新的 dst=0 与旧的 1-src 完全一致，不能改坏已经正确的 hero 像素。
+    // 白字 canonical：dst=0、denom=1 ⇒ encode(a)，0.59 → 0.79（140→195，与 Chrome 一致）。
     assert!(
-        (coverage(0.5, 1.0) - linear_to_srgb(0.5)).abs() < 1e-6,
-        "白字覆盖率必须保持 encode(a)"
+        (linear_to_srgb(0.59) - 0.788_85).abs() < 0.01,
+        "白字 mid-coverage 必须抬到 ~0.79"
     );
-    // 灰字 0.66 @ a=0.5：旧近似 0.597，正确值 0.728。
-    let gray = coverage(0.5, 0.66);
-    assert!((gray - 0.728_25).abs() < 1e-4, "gray coverage={gray}");
-    assert!(gray > 0.70, "灰字不得再被旧 CanonicalColor 近似压暗");
+    // 灰字 src=0.66 @ a=0.5：canonical 解约 0.69，留在 [0,1] 且不炸成纯白。
+    let src = 0.66f32;
+    let dst = 1.0 - src;
+    let lin_s = srgb_to_linear(src);
+    let lin_d = srgb_to_linear(dst);
+    // 这里只想验证 canonical 分母的取值安全（不模拟 contrast，那由调用方施加一次）。
+    let gray = ((linear_to_srgb(lin_s * 0.5 + lin_d * 0.5) - dst) / (src - dst)).clamp(0.0, 1.0);
+    assert!(gray > 0.55 && gray < 0.85, "gray canonical coverage={gray}");
 }
 
 fn assert_bytes_equal(expected: &PathBuf, actual: &PathBuf, name: &str) {

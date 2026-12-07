@@ -61,19 +61,24 @@ float3 apply_text_contrast(float3 a, float3 src_encoded) {
 // `srgb_to_linear` 是唯一一次解码，不再是旧管线里叠加在 already-linear 颜色
 // 上的第二次 transfer；本函数本身不要再加 gamma 提升，否则小字会发白糊。
 float gamma_correct_coverage(float a, float src_encoded) {
-    // D1-DST：Skia 的 CanonicalColor 假设背景是文字色的感知反色（1-src）；
-    // 在深色主题的实际黑底上对 secondary 灰字（src≈0.66）会把目标算成 0.34
-    // 灰，覆盖率低估约 18%（a=0.5: 0.597 vs 正确 0.728）⇒ 字偏暗/发虚。
-    // 后缓冲是 UNORM 直写、深色主题背景就是黑，白字时 1-src 原本也为 0，
-    // 所以按实际背景取 0：白字逐值不变，灰字恢复正确覆盖率。
-    float dst = 0.0f;
-    float denom = 2.0f * src_encoded - 1.0f;
+
+    // Skia `SkTMaskGamma_build_correcting_lut`（third_party/skia/src/core/SkMaskGamma.cpp:78）：
+    // 背景不是"实际背景"，而是**canonical 反色 `dst = 1 - src`**。这个假设是 LUT
+    // 稳定的前提：用实际黑底（dst=0）时，灰字 src≈0.66 的分母 `2·src-1` 只剩 0.32，
+    // 解出来的 alpha 会冲到 >1 并 clamp 成纯白 —— 真机表现为小字炸成白噪声块。
+    // 白字 src=1 ⇒ dst=0，与原实现逐值相同（linear_to_srgb(a)）。
+    float src = clamp(src_encoded, 0.0f, 1.0f);
+    float dst = 1.0f - src;
+    float denom = src - dst;
     if (abs(denom) < 0.05f) {
         return a; // 中灰文字：线性与 gamma 空间差异很小，避免除零。
     }
-    float lin_s = srgb_to_linear(src_encoded);
+    float lin_s = srgb_to_linear(src);
     float lin_d = srgb_to_linear(dst);
-    float corrected = linear_to_srgb(lin_s * a + lin_d * (1.0f - a));
+    // contrast 由调用方的 `apply_text_contrast` 施加恰好一次（Skia LUT 的顺序：
+    // 先 apply_contrast 再 transfer）。这里只做 gamma，不能重复 contrast。
+    float lin_out = lin_s * a + lin_d * (1.0f - a);
+    float corrected = linear_to_srgb(lin_out);
     return clamp((corrected - dst) / denom, 0.0f, 1.0f);
 }
 
@@ -371,27 +376,33 @@ float4 ShadeSource(VSOut i) {
         // 缩小时自动加宽以避免闪烁。导数在分支外求，保证 uniform 控制流。
         float s_msdf = max(min(texel.r, texel.g), min(max(texel.r, texel.g), texel.b));
         float aa = clamp(0.25 * fwidth(s_msdf), 1e-5, 0.5);
-        // CPU 参考光栅与无导数环境用 `w` 兜底。
-        // 2026-11 CLI 实测：0.15 档使 15px CJK 的过渡带只有 0.25 屏幕像素，
-        // 笔画呈 1px 硬芯（灰度过渡只占 2.9%，真机 Edge 占 11~21%）。
-        // 用排版端按 AA_BAND 算出的整档 `w` 作下限，让小字笔画有与 ClearType
-        // 可比的软过渡，而不改固定的 0.25*fwidth 系数。
-        //
-        // D1：13px 中文字时 w ≈ 0.46，原来的 `w * 1.0` 让 smoothstep 过渡带
-        // 覆盖几乎整条 SDF 值域 —— 字腔被填实、笔画碎片化（灰块症状）。
-        // 封顶到 0.25（与 fwidth 的 0.5 上限同档）后仍有 ~0.5 值域的软边，
-        // 但字腔重新镂空。大字的 w 本来就小，行为逐值不变。
-        aa = max(aa, min(w, 0.25));
+        // CPU 参考算出的平滑半宽 `w` 会被这里截断，但**不截到 0.25**。
+        // 2026-11 实测：过渡带只有 0.25 时，15px CJK 的灰度边缘占比 2.9%，
+        // 而 Edge/ClearType 是 11~21% —— 笔画是 1~2 个**全饱和**像素，边上没有
+        // 灰阶过渡膜。真机对照 Chrome 渲染的同一段 14px CJK（同一 HTML 源）：
+        // 每条笔画是 `0 21 126 160 108 3` 这样 4~5 像素的软沿（1px 实心 + 两侧
+        // 各约 1px 斜坡），我们的是 `0 0 160 160 0 0`（2px 实心硬边）—— 观感上
+        // 就是"发糊、发硬"。所以上限抬到 `min(w, 0.5)`：小字号过渡带回到约 1px，
+        // 与 `0.25*fwidth` 系数分开。阈值中点仍是 SDF 的 0.5，字形粗细不变，
+        // 只是把硬边换成灰阶斜坡。
+        aa = max(aa, min(w, 0.5));
 
         if (mode < 0.5) {
             // 替身/降级：没有真实距离场，退回覆盖率位图。
             coverage = texel.a;
         } else if (mode < 1.5) {
             coverage = smoothstep(0.5 - aa, 0.5 + aa, texel.r);
+            // same as MSDF below: the smoothstep ramp is already the AA fringe.
+            skip_text_correction = true;
         } else if (mode < 2.5) {
             // 灰度 MSDF：4x 子样本均值覆盖率（Skia SkScalerContext.cpp:625 的原理）。
             // 中心零交叉不动 ⇒ 笔画宽度不回退；边缘从 1px 硬芯变成软过渡。
             coverage = msdf_coverage_4x(i.uv, duv_dx, aa, emb, s_msdf, sample_bias_px);
+            // 2026-12-05：SDF 覆盖率同样走 Skia correcting LUT。之前跳过是因为
+            // 旧实现用**实际黑底**(dst=0)，灰字分母只剩 0.32 → white-noise 块。
+            // 改成 Skia canonical `dst = 1 - src` 后，白字 0.59→0.79（140→195，
+            // 与 Chrome 的横棒一致），灰字 0.59→0.68（温和抬升，不炸）。
+            // AA 带已按字号收缩（小字 0.15px），斜坡不会被压平。
         } else if (mode < 4.5) {
             // LCD：Skia 的 12-tap 高斯 FIR。BGR 只镜像 taps 方向，不改变像素网格
             // 偏置。FIR_R/G/B 的加权中心正是像素内的 1/6、1/2、5/6；加上同一份

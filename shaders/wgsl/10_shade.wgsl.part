@@ -25,13 +25,15 @@ fn apply_text_contrast3(a: vec3f, src: vec3f) -> vec3f {
 // D1：`src` 是顶点色反解出的 **sRGB 编码**文字色（截图端不再编码），
 // 这里的 srgb_to_linear 是唯一一次解码；不要再额外抬 gamma，否则小字发白糊。
 fn gamma_correct_coverage(a: f32, src: f32) -> f32 {
-    // D1-DST：与 HLSL 同 —— 深色主题 UNORM 目标的实际背景是黑，不能拿 1-src
-    // 当背景（灰字会偏暗约 18%）。白字时两者都是 0，行为不变。
-    let dst = 0.0;
-    let denom = 2.0 * src - 1.0;
+    // Skia canonical `dst = 1 - src`，见 HLSL 同名函数的 2026-12-05 注释。
+    // 用实际黑底(dst=0) 会让灰字分母只剩 0.32 → alpha 冲到 >1 → 白噪声块。
+    let s = clamp(src, 0.0, 1.0);
+    let dst = 1.0 - s;
+    let denom = s - dst;
     if (abs(denom) < 0.05) { return a; }
-    let lin_s = srgb_to_linear(src);
+    let lin_s = srgb_to_linear(s);
     let lin_d = srgb_to_linear(dst);
+    // contrast 由调用方 apply_text_contrast 施加一次；这里只做 gamma。
     let out = linear_to_srgb(lin_s * a + lin_d * (1.0 - a));
     return clamp((out - dst) / denom, 0.0, 1.0);
 }
@@ -183,15 +185,20 @@ fn shade_source(i: VsOut, nv12: bool) -> vec4f {
         let s_msdf = max(min(texel.r, texel.g), min(max(texel.r, texel.g), texel.b));
         // 与 HLSL 一致：用排版端按 AA_BAND 算出的整档 w 作过渡带下限。
         // D1：与 HLSL 同一处封顶 —— 13px 的 w≈0.46 不再占满整条 SDF 过渡带。
-        let aa = max(clamp(0.25 * fwidth(s_msdf), 0.00001, 0.5), min(w, 0.25));
+        let aa = max(clamp(0.25 * fwidth(s_msdf), 0.00001, 0.5), min(w, 0.5));
 
         if (mode < 0.5) {
             coverage = texel.a;
         } else if (mode < 1.5) {
             coverage = smoothstep(0.5 - aa, 0.5 + aa, texel.r);
+            // same as MSDF below: the smoothstep ramp is already the AA fringe.
+            skip_text_correction = true;
         } else if (mode < 2.5) {
             // 灰度 MSDF：4x 子样本均值覆盖率（Skia SkScalerContext.cpp:625）。
             coverage = msdf_coverage_4x(i.uv, duv_dx, aa, emb, s_msdf, sample_bias_px);
+            // 与 HLSL 镜像：SDF 覆盖率走 Skia correcting LUT（canonical dst=1-src）。
+            // 旧版用实际背景 dst=0 会把灰字放大成白噪声；修正后白字 140→195，
+            // 与 Chrome 同一笔一致。
         } else if (mode < 4.5) {
             // LCD：Skia 12-tap 高斯 FIR。三个通道的加权中心是像素内 1/6、1/2、5/6；
             // 加同一份 sample_bias_px 后落到设备像素网格。BGR 只镜像 taps（dir），
