@@ -506,6 +506,10 @@ pub(crate) const FONT_CANDIDATES: &[&str] = &[
     // Windows
     "C:\\Windows\\Fonts\\segoeui.ttf",
     "C:\\Windows\\Fonts\\msyh.ttc", // 微软雅黑 —— 含 CJK
+    // 雅黑粗体：`font-weight: 600` 的 CJK 标题在 Edge/DirectWrite 下会命中
+    // Bold（600 距 700 比距 400 近）；缺这一份就只能用 Regular + 轻微合成，
+    // 实测 24px 中文标题的墨量只有 Edge 的 0.67。
+    "C:\\Windows\\Fonts\\msyhbd.ttc",
     "C:\\Windows\\Fonts\\arial.ttf",
     "C:\\Windows\\Fonts\\tahoma.ttf",
     // Linux
@@ -686,7 +690,7 @@ impl GlyphSource for AbGlyphSource {
             .h_advance(GlyphId(glyph_id.min(u16::MAX as u32) as u16))
     }
 
-    fn set_synthetic_bold(&mut self, display_px: f32) {
+    fn set_synthetic_bold(&mut self, display_px: f32, weight: u16) {
         // 15px CJK 的 Edge 等价值来自 wght≈700 的粗实例；静态 MiSans 用轮廓外扩
         // 近似它。17~24px 用较小的一档补回 embolden 下调后失去的墨量；
         // 更大字号天然够粗，且拉丁字形完全不走这条路。
@@ -694,12 +698,24 @@ impl GlyphSource for AbGlyphSource {
         // d=1.8 → 3.080 / 1px 30.0% / mass 0.3114；d=2 → 3.152 / 28.8% / 0.3158；
         // d=5 → 4.576 且字怀被挤没。真机 Edge(NotoSansSC-VF wght700) 是
         // 3.094 / 27.9% / 0.2936，所以取 1.8：runMean 差 0.5%，不堆墨。
-        let d = if display_px <= 16.0 {
-            1.8
-        } else if display_px <= super::stack::STEM_DARKEN_MAX_PX {
-            1.0
-        } else {
+        let d = if weight <= 400 && display_px > 24.0 {
+            // Regular 且字号足够大：不外扩，笔画保持字体设计的宽度（含拉丁）。
             0.0
+        } else {
+            // 合成粗体按 **em 的固定比例**外扩，而不是按显示字号分档：
+            // SDF 图集档位（128/256/512）与字号不成比例，同一份"基准像素"常量
+            // 在不同字号上对应的显示像素差一倍。固定 `0.02 × 档位` = 每侧 0.02em，
+            // 于是任何字号、任何字族（拉丁 / CJK）的增粗量一致。
+            //
+            // 真机标定：Chrome 渲染同一段 hero（48px / weight 600 拉丁）笔芯 6px，
+            // Segoe UI Regular 4px —— 每侧 +1px ≈ 0.02em；13px CJK（weight 500）
+            // 原先标定的 1.8 基准像素正是 128 档的 1.4%，与 0.02em 同量级。
+            //
+            // ⚠ `weight <= 400` 也走这一档：小字号 regular 的 1px 笔画撑不过 AA
+            // 斜坡 —— 真机实测 13px CJK Regular 只有 17% 实心像素，整行发虚。
+            // DirectWrite / Skia 在小字号上同样做与字重无关的 stem darkening。
+            // 24px 以上笔画天然够粗，Regular 不外扩（见上面的分支）。
+            0.02 * super::sdf::sdf_tier(display_px) as f32
         };
         self.set_synthetic_bold_px(d);
     }
@@ -834,7 +850,7 @@ impl GlyphSource for AbGlyphSource {
         // 轮廓线段（供 MSDF 用）：ttf_parser 的字体单位 → 像素用 px/upem，
         // 这正是 ab_glyph 内部的水平缩放因子；origin 用它的 px_bounds.min 对齐。
         let px_per_unit = px / self.units_per_em();
-        let (coverage, segments) = if self.synthetic_bold_px > 0.0 && self.is_cjk_glyph(glyph_id) {
+        let (coverage, segments) = if self.synthetic_bold_px > 0.0 {
             // 静态 CJK 字体没有 `wght` 轴：从**现有轮廓**派生一份更粗实例。
             // 覆盖率与 MSDF 线段必须一起换，否则 RGB 中位数与 alpha SDF 会错位。
             let contours = outline_contours(
@@ -919,6 +935,10 @@ impl GlyphSource for AbGlyphSource {
 
     fn font_id(&self) -> u32 {
         self.font_id
+    }
+
+    fn font_data(&self) -> Vec<(u32, &[u8])> {
+        vec![(self.font_id, self.font_bytes())]
     }
 }
 

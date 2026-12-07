@@ -247,7 +247,12 @@ pub trait GlyphSource {
     /// 与 `TextStyle::embolden`（SDF 阈值偏移）正交：这里真的推宽轮廓，
     /// 用来给没有 `wght` 可变轴的静态中文字体补一份更粗实例。
     /// 默认无操作；只有 `AbGlyphSource` 实现它，且只对 CJK 字形生效。
-    fn set_synthetic_bold(&mut self, _display_px: f32) {}
+    /// `weight` 是这一帧请求的字重（CSS `font-weight`，400 = Regular）。
+    ///
+    /// 实现方**必须**按 `weight` 门控：`weight <= 400` 时不做外扩，否则 400 的字
+    /// 会被无端撑粗、笔画并拢成"糊在一起"（见 `ab_glyph_source::set_synthetic_bold`
+    /// 里的真机实测数据）。
+    fn set_synthetic_bold(&mut self, _display_px: f32, _weight: u16) {}
 
     /// 字体来源里是否已有斜体 / 倾斜 face。
     ///
@@ -265,6 +270,14 @@ pub trait GlyphSource {
     /// 默认 `false`：替身与不实现合成粗体的来源不需要第二份位图。
     fn is_cjk(&self, _font_id: u32, _glyph_id: u32) -> bool {
         false
+    }
+
+    /// 该来源包含的全部字体：`(font_id, 字体字节)`。
+    ///
+    /// 供需要自行解析 SFNT 的消费者（如 Skia 1:1 覆盖率栅格器）拿到与宿主
+    /// 完全一致的那份字节，按 `font_id` 对齐图集键。默认空：替身没有真实字体。
+    fn font_data(&self) -> Vec<(u32, &[u8])> {
+        Vec::new()
     }
 
     /// 选择 COLR v1 的 CPAL 调色板。默认无操作（非彩色字形来源）。

@@ -404,13 +404,28 @@ pub fn analytic_contour_device_with(
     // raw `glyf` point list may contain consecutive off-curve controls; those are split
     // by their implied on-curve midpoint exactly like `SkPathEdgeIter` /
     // `raster.rs:52-56`. One analytic edge per verb — `SkEdgeBuilder.cpp:324-352`.
+    //
+    // ⚠ 先旋转到 on-curve 起点，并保证末点显式等于首点，然后**只在游标回到 0 时停**。
+    // 原实现按 `guard < n` 固定跑 n 步，而点列本身已经含闭合重复点：一条 10 点的
+    // 内孔轮廓会走完一圈后再走半圈。后果（text-probes/refprobe 实测，48px 'e'）：
+    //   - 外轮廓有符号面积 473 px² vs 参考 305 px²（+55%）；
+    //   - 内孔 -139.5 px² vs 参考 -68.4 px²（环绕数 -2）；
+    //   - A8 掩码右上碗被填实、右下缺失，看起来像「字被削掉一块」。
     let start = contour.iter().position(|p| p.on_curve).unwrap_or(0);
-    let mut cur_pt = contour[start];
-    let mut i = (start + 1) % n;
-    let mut guard = 0usize;
-    while guard < n {
-        guard += 1;
-        let next = contour[i];
+    let mut pts: Vec<ConicPoint> = Vec::with_capacity(n + 1);
+    pts.extend_from_slice(&contour[start..]);
+    pts.extend_from_slice(&contour[..start]);
+    if pts.len() < 2 {
+        return out;
+    }
+    if pts.last() != Some(&pts[0]) {
+        pts.push(pts[0]);
+    }
+    let n = pts.len();
+    let mut cur_pt = pts[0];
+    let mut i = 1;
+    while i != 0 {
+        let next = pts[i];
         if next.on_curve {
             out.extend(line_vertices_with(dev(cur_pt), dev(next), mode));
             cur_pt = next;
@@ -420,15 +435,11 @@ pub fn analytic_contour_device_with(
         // `next` is a quadratic control. Its endpoint is the following on-curve point,
         // or the implied midpoint between two consecutive off-curve points.
         let j = (i + 1) % n;
-        let (end, consumed_two) = if contour[j].on_curve {
-            (contour[j], false)
+        let (end, consumed_two) = if pts[j].on_curve {
+            (pts[j], false)
         } else {
             (
-                ConicPoint::new(
-                    (next.x + contour[j].x) * 0.5,
-                    (next.y + contour[j].y) * 0.5,
-                    true,
-                ),
+                ConicPoint::new((next.x + pts[j].x) * 0.5, (next.y + pts[j].y) * 0.5, true),
                 true,
             )
         };
@@ -592,7 +603,15 @@ pub fn analytic_contours_matrix_space(
     // Font units -> device px, ink-relative, y-down (msdf.rs:145-174).
     let tx = -ink_origin.0;
     let ty = ink_origin.1;
-    let device = analytic_contours_device(contours, scale, tx, ty);
+    // Skia 路径用 `EdgeMode::Skia`：Y snap 到 1/4 像素格 + `diff_to_shift` 的
+    //  Chord 数，正是 `SkAnalyticEdge` 的原生行为。
+    //
+    //  曾误用 `EdgeMode::Exact`（为 MSDF 的精确面积积分设计）：`EXACT_CHORD_TOL_PX`
+    //   = 0.00125 px 会把每条 conic 拆成几十段，一个 24px 的「从」字产出 856 条
+    //   微边，其中每行有 25~99 条边在行内起止。`rasterize_a8_fixed` 的 sub-band
+    //   walker 只保留跨满 sub-band 的边，大量微边不构成有效 crossing，字形被
+    //   削成 1~3 个像素 —— 整字消失或糊成细线。
+    let device = analytic_contours_device_with(contours, scale, tx, ty, EdgeMode::Skia);
     let edges = matrix_space_contours(&device, origin, phase, vertical, spp);
     let (iw, ih) = intermediate_dims(dst_width, dst_height, vertical, spp);
     (edges, iw, ih)
@@ -867,6 +886,29 @@ mod tests {
         assert_eq!(snap_y(FIXED_ONE / 8), FIXED_ONE / 4);
         assert_eq!(snap_y(FIXED_ONE / 4), FIXED_ONE / 4);
         assert_eq!(snap_y(-FIXED_ONE / 8), 0);
+    }
+
+    #[test]
+    fn closed_contour_is_traced_exactly_once() {
+        // on/off 交替 + 末尾闭合重复点 —— 正是 ttf_parser 给出的形状。
+        // 旧实现固定走 n 步，会绕 1.8 圈：48px 'e' 的内孔有符号面积翻倍
+        // （-139.5 vs 参考 -68.4），A8 掩码右上碗被填实。
+        //
+        // 断言不比绝对面积（Skia 的粗细分本就会损失一点面积），而是比
+        // 「带重复点」与「去掉重复点」两条输入必须产出**同一串**边。
+        let c = vec![
+            ConicPoint::new(0.0, 0.0, true),
+            ConicPoint::new(4.0, 0.0, false),
+            ConicPoint::new(8.0, 4.0, true),
+            ConicPoint::new(8.0, 12.0, false),
+            ConicPoint::new(0.0, 12.0, true),
+            ConicPoint::new(0.0, 0.0, true), // 闭合重复点
+        ];
+        let v = analytic_contour_device_with(&c, 1.0, 0.0, 0.0, EdgeMode::Skia);
+        let v2 = analytic_contour_device_with(&c[..c.len() - 1], 1.0, 0.0, 0.0, EdgeMode::Skia);
+        assert_eq!(v, v2, "闭合重复点不得让轮廓多走一圈");
+        // 一圈的形状至少要有 4 条边，且不能超过源点数太多。
+        assert!(v.len() >= 4 && v.len() <= c.len() * 8, "got {}", v.len());
     }
 
     #[test]

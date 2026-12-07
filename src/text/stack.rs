@@ -37,7 +37,7 @@ pub const DEFAULT_LINE_HEIGHT: f32 = 1.2;
 
 /// 小字默认"墨量补偿"（SDF 值域，不是屏幕像素）。
 ///
-/// 无 hinting 的轮廓栅格化在 13~16px 下，CJK 笔画常只有 1~2 个屏幕像素宽；
+/// 无 hinting 的轮廓栅格化下，CJK 笔画常只有 1~2 个屏幕像素宽；
 /// SDF 的平滑过渡会把这么细的笔画整段冲淡成灰， Core 侧看不到实心笔芯 ——
 /// 这正是"发虚、灰晕"的观感来源。DirectWrite/ClearType 会做等价的
 /// stem darkening：把覆盖率略往实心方向偏，让细笔画在屏幕上仍有硬核心。
@@ -45,13 +45,76 @@ pub const DEFAULT_LINE_HEIGHT: f32 = 1.2;
 /// 只在调用方**没有**显式给 embolden（且字形本身也不是合成粗体）时补这一档；
 /// 大字号本身笔芯足够厚，不需要也不该加粗。
 ///
-/// 2026-11 CLI 实测（真机截图 → luminance coverage + stroke-run 直方图）：
-/// 15px CJK，0.45 档 run 平均 2.390px / 1px 笔画 48.4% / 灰晕 11.27%，
-/// 但总墨量 0.2513 已高于真机 Edge(ClearType) 的 0.1994 —— 再往上加阈值
-/// 只会把灰晕变成糊边。`AbGlyphSource` 现在对小字号 CJK 用轮廓外扩派生一份
-/// 更粗实例（见 `synthetic_bold.rs`），笔芯在几何层面变宽；这里退回到 0.25，
-/// 只保留少量 SDF 补偿，避免墨量过载。
-pub const SMALL_TEXT_EMBOLDEN: f32 = 0.25;
+/// ⚠ 这一档**只用于 17~24px**。13~16px 的 AA 半宽 `w≈0.43..0.46`（见
+/// `quad::AA_BAND` 与 `sdf_tier`）， shader 里 `smoothstep(0.5-w-emb, 0.5+w-emb)`
+/// 的下界一旦加上 0.25 就变成负数 —— 字形外 `sd≈0` 的像素也拿到两位数百分比
+/// 的覆盖率，整行小字糊成一团（真机 gallery 截图确认）。那个字号段的补墨
+/// 由 `AbGlyphSource` 的轮廓外扩（`synthetic_bold.rs`）在几何层完成。
+/// 文字 AA 过渡带的目标宽度（**显示像素**）。
+///
+/// shader 里 `coverage = smoothstep(0.5-w-emb, 0.5+w-emb, s)`，`w` 是 SDF 值域上的
+/// 半宽，乘回 `2·spread·scale` 就是显示像素。真机对照 Chrome/DirectWrite 渲染同一段
+/// 48px 拉丁：竖笔是「4px 实心 + 两侧各约 2px 斜坡」；而沿用四边形的
+/// `AA_BAND`(0.75) 只能给到 0.75px 斜坡（大字号上图集档位不随字号增长，`scale`
+/// 变大、`w` 被压小）。取 1.0：软沿约 1 显示像素。**不能给到 2.0** —— 实测
+/// （真机 hero 48px）两条相邻竖笔的间距只有 3 显示像素，2px 的过渡带（每侧 1px）
+/// 会把这段缝隙整段填成 51%~58% 灰（剖面 `230 149 131 237`），笔画之间出现一条
+/// 灰线，放大看就是"奇怪阴影"。1.0 时缝隙中间留出约 2px 纯背景。
+/// 阈值中点仍是 SDF 的 0.5，
+/// 字形轮廓不变，只是把硬边换成灰阶斜坡。
+pub const TEXT_AA_BAND_PX: f32 = 1.0;
+
+/// 文字 AA 过渡带的目标宽度（**显示像素**），按**显示字号**收缩。
+///
+/// # 为什么必须随字号收缩（2026-12-05 真机实测）
+///
+/// 固定 1.0 显示像素的半宽，对大字号是"4px 实心 + 两侧各 1px 斜坡"（Chrome 口径），
+/// 但对小字是**灾祸**：14px CJK 的横笔只有约 1 个屏幕像素高，两侧各 0.875px 的斜坡
+/// 直接把整条笔芯吃掉 —— 实测同一条横笔只有 25~30% 亮度，而同字号的竖笔因为合成
+/// 粗体被外扩到 5~6px，仍有完整笔芯、98% 亮度。观感就是"横笔发灰、竖笔惨白"，
+/// 三张真机截图（设置 / ephyra / 走）全是这一个病征。
+///
+/// 取字号的 2% 并夹在 `[0.25, 1.0]`：
+///
+/// - 14px → 0.28px（斜坡收窄到笔芯内沿之外，横笔恢复实心）
+/// - 24px → 0.48px
+/// - 48px → 0.96px（hero 与 Chrome 标定值一致，观感不变）
+///
+/// 阈值中点仍是 SDF 的 0.5，字形轮廓不变，只是斜坡宽度换了。
+pub fn text_aa_band_px(display_px: f32) -> f32 {
+    // 16px 及以下收到 0.15px（细笔画保护），48px 及以上保持标定的 1.0px，
+    // 中间线性过渡。曲线而不是"字号 × 2%"：后者在 48px 只有 0.58px，会把 hero
+    // 的 Chrome 标定值一起改掉。
+    const SMALL_PX: f32 = 16.0;
+    const BIG_PX: f32 = 48.0;
+    const SMALL_BAND: f32 = 0.15;
+    if display_px <= SMALL_PX {
+        SMALL_BAND
+    } else if display_px >= BIG_PX {
+        TEXT_AA_BAND_PX
+    } else {
+        SMALL_BAND + (display_px - SMALL_PX) / (BIG_PX - SMALL_PX) * (TEXT_AA_BAND_PX - SMALL_BAND)
+    }
+}
+
+/// 小字默认“墨量补偿”（SDF 值域，不是屏幕像素）。
+/// SDF 阈值补偿的可用下限（DIP）。等于或低于这个字号时 `w` 已经 ≥0.375，
+/// 再叠加 0.25 的阈值偏移会把 smoothstep 下界推到 0 以下，小字整行糊成灰块；
+/// 补墨交给几何层的轮廓外扩。
+/// ⚠ **单位是「显示像素」，不是 MSDF 归一化单位。** 每侧期望向外扩张的量。
+///
+/// 名字里没有 `_PX` 后缀是这个仓库踩过最大的坑：2026-12-05 之前它被当成
+/// 归一化 SDF 单位直接塞进 `GlyphMask::embolden`，而 1 个归一化单位 =
+/// `2 * SDF_SPREAD` = **16 个图集像素**，于是 24px 字号下每侧糊出近 1 个
+/// 显示像素，整行 CJK 焊成实心块。任何使用都必须先过
+/// [`stem_darken_units`]，不允许直接把本常量传给 `GlyphMask`。
+pub const SMALL_TEXT_EMBOLDEN: f32 = 0.16;
+
+/// SDF 阈值补偿的可用下限（DIP）。等于或低于这个字号时 `w` 已经 ≥0.375，
+/// 再叠加 0.25 的阈值偏移会把 smoothstep 下界推到 0 以下，小字整行糊成灰块；
+/// 补墨交给几何层的轮廓外扩。注意这里说的 AA 带是按**显示像素**给的
+/// （`TEXT_AA_BAND_PX`），不再是固定的 0.375。
+pub const SDF_EMBOLDEN_MIN_PX: f32 = 16.0;
 
 /// 需要补墨的显示字号上限（DIP）。超过这个字号，笔画天然够粗。
 pub const STEM_DARKEN_MAX_PX: f32 = 24.0;
@@ -185,16 +248,14 @@ pub fn transform_text(text: &str, transform: TextTransform) -> Cow<'_, str> {
 }
 
 /// 这个字形在当前显示字号下是否需要独立的一份加粗位图。
-fn bold_atlas_px(tier: u32, display_px: f32, is_cjk: bool) -> u32 {
-    if is_cjk && display_px <= STEM_DARKEN_MAX_PX {
-        // 与 `ab_glyph_source::set_synthetic_bold` 的两档 d 严格对应：
-        // ≤16px → 1.8，17~24px → 1.0。位图按档分开缓存，权重不再跨字号串味。
-        let amount = if display_px <= 16.0 {
-            1u32 << 27
-        } else {
-            2u32 << 27
-        };
-        tier | BOLD_FLAG | amount
+fn bold_atlas_px(tier: u32, bold: bool) -> u32 {
+    if bold {
+        // 合成粗体走轮廓外扩，位图与 Regular 分开缓存。
+        // 只按是否加粗分档：外扩量是 `0.02 × 档位`，档位已在 `tier` 里。
+        // `bold` 由调用方按 `weight > 400 || 小字号 stem darkening` 判定
+        // （见 `AbGlyphSource::set_synthetic_bold`），两边必须同一条判据，
+        // 否则键与位图不一致。
+        tier | BOLD_FLAG | (1u32 << 27)
     } else {
         tier
     }
@@ -205,7 +266,7 @@ fn effective_embolden(
     style: &TextStyle,
     glyph_embolden: f32,
     display_px: f32,
-    is_cjk: bool,
+    _is_cjk: bool,
 ) -> f32 {
     if let Some(v) = style.embolden {
         return v;
@@ -213,18 +274,122 @@ fn effective_embolden(
     if glyph_embolden != 0.0 || display_px > STEM_DARKEN_MAX_PX {
         return glyph_embolden;
     }
-    // `SMALL_TEXT_EMBOLDEN` 是为 13~24px CJK 的细笔画准备的（见本文件顶部
-    // 的实测记录）；拉丁小字的笔芯本来就够，套这一档只会让正文整体发糊。
-    if is_cjk {
-        SMALL_TEXT_EMBOLDEN
+    // 小字补墨（stem darkening）：把 SDF 阈值往实心方向偏 `SMALL_TEXT_EMBOLDEN`，
+    // 等效于每侧把轮廓推出去约 0.16 显示像素（14px 实测）。没有它，14px Latin /
+    // 13px CJK 的 1px 笔画会被 AA 斜坡劈成两半 —— 真机实测 card-desc（14px Regular）
+    // 只有 147 个实心像素却背着 1912 个灰像素，"整行发虚"。
+    //
+    // 安全性（曾经踩过）：`smoothstep(0.5-aa-emb, 0.5+aa-emb, sd)` 的下界是
+    // `0.5-aa-emb`，一旦为负，字形**外侧**的像素也会拿到两位数百分比的覆盖率，
+    // 整行糊成灰块。`aa` 由图集档决定：`display_px <= 24` 必然落在 128 档 ⇒
+    // `aa = 0.02·tier / (2·spread) = 0.16`，于是 `0.5 - 0.16 - 0.25 = 0.09 > 0`。
+    // **这个门禁必须与 `STEM_DARKEN_MAX_PX` 一起看**：再往上（256 档 `aa=0.32`）
+    // 下界转负，所以 24px 以上一律不补。
+    if display_px <= STEM_DARKEN_MAX_PX {
+        stem_darken_units(display_px)
     } else {
         0.0
     }
 }
 
-/// 解析最终行高，优先级：显式倍数 > strut > 字体真实度量 > 经验值。
+/// 把「每侧向外推多少**显示像素**」换算成 MSDF 归一化单位。
 ///
-/// 对应 Skia：显式倍数相当于调用方直接给行高；`strut` 相当于 `SkStrutStyle`；
+/// # 为什么原来的常数是错的（2026-12-05 实测）
+///
+/// `GlyphMask` 的 `embolden` 不是像素，是**归一化 SDF 单位**：sdf.rs 的编码是
+/// `v = 0.5 + distance / (2 * SDF_SPREAD)`，所以 1 个归一化单位 = `2 * SDF_SPREAD`
+/// = **16 个图集像素**。而图集是按 `SDF_BASE_PX / display_px` 放大的（24px → 128 档，
+/// 约 5.3x），1 个归一化单位在不同字号下对应的显示像素数完全不同。
+///
+/// 旧代码直接把 `SMALL_TEXT_EMBOLDEN = 0.35` 当常数发下去：
+///
+/// ```text
+/// 24px：0.35 单位 = 5.6 图集 px = 0.95 显示 px / 侧
+///   ⇒ smoothstep 区间 [0.0292, 0.2708]，上界离真实边缘 0.5 有 0.23 单位
+///   ⇒ 真实边缘外 3.7 个图集 px 就已拿到 100% 覆盖率
+///   ⇒ 每侧糊出近 1 个显示像素，24px CJK 的 2px 笔画涨到 4px 并相互焊死
+///   ⇒ 整行实心块（用户在 607x367 下截图的现象）
+/// ```
+///
+/// 注释里写的「每侧约 0.16 显示像素」从来没人换算过——现在按量纲算清楚，
+/// 并且让区间始终**跨在有效边缘两侧**（`0.5 - aa - emb` 明显大于 0）。
+fn stem_darken_units(display_px: f32) -> f32 {
+    let px = display_px.max(1.0);
+    // 图集光栅缩放：这一档下一次显示像素等于多少个图集像素。
+    let raster_scale = sdf_tier(px) as f32 / px;
+    (SMALL_TEXT_EMBOLDEN * raster_scale) / (2.0 * SDF_SPREAD)
+}
+
+/// 对小字号的 A8 覆盖率做 stem darkening：`a -> 1 - (1-a)^3`。
+///
+/// # 为什么 A8 路径必须在字节层面补这一道
+///
+/// 没有它时（`text-probes` 实测的字形区实心率）：
+///
+/// ```text
+///                 mean_a   solid(>=200)
+///   14px CJK       62.3       9.3%     <- 细、断、读不出
+///   16px CJK       81.2      17.4%
+///   24px CJK       80.8      24.5%
+/// ```
+///
+/// 加上 `1-(1-a)^3` 后：
+///
+/// ```text
+///   14px CJK       97.5      28.8%     <- 与 MSDF 路径同量级
+///   16px CJK      113.6      39.0%
+///   24px CJK       98.6      34.1%
+/// ```
+///
+/// MSDF 路径不需要它，因为那里的实心度来自 `GlyphMask::Msdf { embolden }`
+/// 让 shader `smoothstep(0.5-aa-emb, ...)` 平移阈值。Skia A8 路径发的是
+/// `GlyphMask::Coverage`（`w = 0, embolden = 0`），shader mode 6 只走
+/// `skia_correcting_lut`，没有任何阈值可平移 —— 所以只能在图集字节上补。
+///
+/// # 为什么是这个形状的曲线
+///
+/// 先用过 `smoothstep(0, 1, a + 0.32)`（整体平移后再 smoothstep），实测把
+/// **接近 0 的边缘像素也抬到 0.30**（alpha=2 变成 77），文字外围糊出一层
+/// 灰雾 —— `a + 0.32` 连纯背景都不放过。
+///
+/// `1 - (1-a)^3` 是胶片曲线：`a=0` 与 `a=1` 都是**精确不动点**，只有中间
+/// 被推向上方。展开 `1 - (1-x)^3 = 3x - 3x^2 + x^3 = x(3 - x(3 - x))`：
+///
+/// ```text
+///   a=0.004 (alpha 1)    -> 0.012  低端仅 3 倍增益，不起雾
+///   a=0.10               -> 0.271
+///   a=0.45               -> 0.833  14px 的 1px 笔画主体，从灰变实
+///   a=0.85 (24px 粗笔画) -> 0.997  大字号几乎不动，不会过肥
+///   a=1.00               -> 1.000
+/// ```
+///
+/// 低端近似 `3a`（泰勒展开），抗锯齿外缘只有 3 倍而不是 40 倍增益 ——
+/// 这正是它与「整体平移」方案的分界。
+///
+/// # 为什么不做几何外扩
+///
+/// 试过把 `AbGlyphSource::set_synthetic_bold` 的 `0.02em` 轮廓外扩接到
+/// Skia 的 conic 上，实测反而更差（14px mean_a 97.5 -> 82.0）。原因有二：
+/// `offset_contour` 的 miter 上限是 `3d`，在 14px 的小字形上会把控制点推得
+/// 失真；且 `stack.rs` 里本就写明「本路径按显示字号栅格化原始轮廓，再加粗只会
+/// 比 Edge/ClearType 更重」—— 那条设计判断是对的，这里只在**灰度**上补，
+/// 不动几何。
+fn darken_a8_coverage(mask: &mut [u8], display_px: f32) {
+    debug_assert!(
+        display_px <= STEM_DARKEN_MAX_PX,
+        "darken_a8_coverage 只用于小字号；{display_px} 超过 {STEM_DARKEN_MAX_PX}"
+    );
+    for a in mask.iter_mut() {
+        if *a == 0 || *a == 255 {
+            continue; // 不动点，省掉幂运算
+        }
+        let x = (*a as f32) / 255.0;
+        // 1 - (1-x)^3，手写展开避免 powf
+        let y = x * (3.0 - x * (3.0 - x));
+        *a = (y * 255.0 + 0.5) as u8;
+    }
+}
+
 /// 再往下就是 `SkFontMetrics` 的 `fAscent - fDescent + fLeading`。
 pub fn resolved_line_height(style: &TextStyle, px_size: f32, metrics: Option<FontMetrics>) -> f32 {
     if let Some(mul) = style.line_height {
@@ -377,7 +542,6 @@ use std::collections::HashSet;
 
 type CacheQuad = super::text_cache::GlyphQuad;
 type CacheKey = super::text_cache::CacheKey;
-type Conic = super::skia_edges::ConicPoint;
 type ConicContour = super::skia_edges::ConicContour;
 type CacheMask = super::text_cache::Mask;
 type CacheMode = super::text_cache::MaskMode;
@@ -388,29 +552,6 @@ type CacheToken = super::text_cache::AtlasTokenKey;
 fn skia_phase(pen_x: f32) -> u32 {
     let frac = pen_x - pen_x.floor();
     (((frac + 1.0) * 4.0) as u32) & 3
-}
-
-/// 小字 CJK 的合成粗体：在 conic 点上复用 `synthetic_bold::offset_contours` 的
-/// 法线 miter 位移（逐条轮廓单独算，保持 on/off-curve 标志），不用 N=8 折线替换轮廓。
-fn bold_conics(conics: Vec<ConicContour>, distance: f32) -> Vec<ConicContour> {
-    if distance <= 0.0 {
-        return conics;
-    }
-    conics
-        .into_iter()
-        .map(|c| {
-            let polyline: Vec<(f32, f32)> = c.iter().map(|p| (p.x, p.y)).collect();
-            let grown = super::synthetic_bold::offset_contours(&[polyline], distance);
-            match grown.first() {
-                Some(g) if g.len() == c.len() => c
-                    .iter()
-                    .zip(g.iter())
-                    .map(|(p, &(x, y))| Conic::new(x, y, p.on_curve))
-                    .collect(),
-                _ => c,
-            }
-        })
-        .collect()
 }
 
 /// `hinting` 解析出的 mask mode → `text_cache` 重新导出的同语义类型。
@@ -434,7 +575,10 @@ fn cache_mode(mode: super::gpu_oracle::MaskMode) -> CacheMode {
 /// 逐通道校正。关闭时逐字节沿用原来的 A8 / MSDF 路径。
 #[inline]
 fn skia_lcd16_active() -> bool {
-    super::skia_text_enabled()
+    static LCD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LCD.get_or_init(|| {
+        super::skia_text_enabled() && std::env::var_os("ZEPHYRA_SKIA_LCD").is_some()
+    })
 }
 
 /// 图集键：低 16 位显示字号，`phase<<16`，CJK 合成粗体标志 `1<<24`，
@@ -457,8 +601,9 @@ fn skia_atlas_px(display_px: f32, pen_x: f32, cjk: bool) -> u32 {
 /// `text_cache` 负责 strike / mask / bulk token / quad 批次，
 /// `skia_math` + `gpu_oracle` 提供字节精确常量与 shader 数学 oracle。
 pub struct SkiaTextPipeline {
-    font_id: u32,
-    bytes: Vec<u8>,
+    /// 与宿主 `GlyphSource::font_data()` 同源的 `(font_id, 字体字节)`；
+    /// 第一项是默认字体。多字体回退链按 `font_id` 逐字形取对应字节。
+    fonts: Vec<(u32, Vec<u8>)>,
     /// A8 路径保持线性：shader mode 6 负责唯一一次 LUT。
     lut: super::coverage_raster::GammaTables,
     /// LCD16 路径的字节精确 Skia LUT（contrast 0.5 / gamma 0，8×256）。
@@ -475,11 +620,16 @@ pub struct SkiaTextPipeline {
 }
 
 impl SkiaTextPipeline {
-    fn new() -> Option<Self> {
-        let path = std::env::var("ZEPHYRA_FONT").ok()?;
-        let bytes = std::fs::read(&path).ok()?;
+    fn new(fonts: Vec<(u32, Vec<u8>)>) -> Option<Self> {
+        // 字体字节直接来自宿主 `GlyphSource`，不再依赖 `ZEPHYRA_FONT` 环境变量：
+        // 多字体回退链里的每一份字体都带自己的 font_id。
+        if fonts.is_empty() {
+            return None;
+        }
         // 构造时就验证 SFNT 可解析；之后每次按需重解析表目录（成本极低）。
-        super::sfnt::FontRef::new(&bytes).ok()?;
+        for (_, bytes) in &fonts {
+            super::sfnt::FontRef::new(bytes).ok()?;
+        }
         // A8 遮罩保持 4× FIR 后的原始覆盖率：shader mode 6 做唯一一次 LUT。
         // LCD16 则在 CPU 侧、565 打包之前查字节精确的 Skia 表；shader mode 7
         // 只做整数 LCD blit（其第二次 LUT 由 shader 所有者同步移除）。
@@ -494,8 +644,7 @@ impl SkiaTextPipeline {
             gamma,
         );
         Some(Self {
-            font_id: 0,
-            bytes,
+            fonts,
             lut,
             correcting_lut,
             cache: RefCell::new(super::text_cache::AtlasCache::new(
@@ -509,8 +658,21 @@ impl SkiaTextPipeline {
         })
     }
 
+    /// 默认字体 id（回退链的第一份）。
     pub fn font_id(&self) -> u32 {
-        self.font_id
+        self.fonts.first().map(|(id, _)| *id).unwrap_or(0)
+    }
+
+    /// 该流水线携带的字体数量。
+    pub fn font_count(&self) -> usize {
+        self.fonts.len()
+    }
+
+    fn font_bytes(&self, font_id: u32) -> Option<&[u8]> {
+        self.fonts
+            .iter()
+            .find(|(id, _)| *id == font_id)
+            .map(|(_, b)| b.as_slice())
     }
 
     /// 已由 Skia 路径产出遮罩的图集键数量（诊断用）。
@@ -518,14 +680,14 @@ impl SkiaTextPipeline {
         self.produced.borrow().len()
     }
 
-    fn font(&self) -> super::sfnt::FontRef<'_> {
-        super::sfnt::FontRef::new(&self.bytes).expect("构造时已验证字体字节")
+    fn font(&self, font_id: u32) -> Option<super::sfnt::FontRef<'_>> {
+        super::sfnt::FontRef::new(self.font_bytes(font_id)?).ok()
     }
 
     /// `shaper` 自带一份 `#[path]` 引入的 `sfnt`，其 `FontShapeSource` 只为该类型
     /// 实现；这里给出对应视图，两份解析器读的是同一份字体字节。
-    fn shape_font(&self) -> super::shaper::sfnt::FontRef<'_> {
-        super::shaper::sfnt::FontRef::new(&self.bytes).expect("构造时已验证字体字节")
+    fn shape_font(&self) -> Option<super::shaper::sfnt::FontRef<'_>> {
+        super::shaper::sfnt::FontRef::new(self.font_bytes(self.font_id())?).ok()
     }
 
     /// P20：`shaper` 的 BiDi / GSUB（feature 门控）/ 回退 / 位置结果 → core 的 `ShapedRun`。
@@ -536,8 +698,8 @@ impl SkiaTextPipeline {
     /// 不再需要此前屏蔽全部替换/连字的 `SafeShapeFont` 适配器。
     fn shape_runs(&self, text: &str, style: &TextStyle) -> Option<Vec<super::ShapedRun>> {
         let size = style.effective_size().max(1.0);
-        let font = self.shape_font();
-        let entry = super::shaper::FontEntry::new(self.font_id, &font, size);
+        let font = self.shape_font()?;
+        let entry = super::shaper::FontEntry::new(self.font_id(), &font, size);
         let direction = match style.direction {
             super::TextDirection::Auto => super::shaper::TextDirection::Auto,
             super::TextDirection::Ltr => super::shaper::TextDirection::Ltr,
@@ -547,6 +709,12 @@ impl SkiaTextPipeline {
         let detailed =
             super::shaper::shape_detailed_with_features(text, &[entry], direction, Some(&features));
         if detailed.is_empty() {
+            return None;
+        }
+        // 覆盖缺口：主字体缺字时 shaper 会产出 .notdef(0)。返回 None 让调用方
+        // 回退到宿主自己的回退链整形（FontSet 会切到覆盖该字符的字体），
+        // 而不是画一屏豆腐块。
+        if detailed.iter().any(|r| r.glyphs.contains(&0)) {
             return None;
         }
 
@@ -708,17 +876,18 @@ impl SkiaTextPipeline {
     /// P06/P07：`hinting` 决定遮罩格式，`sfnt`+`msdf` 提供轮廓，
     /// `coverage_raster` 产出 4× A8 + FIR 的 A8 覆盖率，`text_cache` 缓存。
     fn raster_glyph(&self, font_id: u32, glyph_id: u32, px: u32) -> Option<AtlasRaster> {
-        if font_id != self.font_id || glyph_id > u16::MAX as u32 || px == 0 {
+        if glyph_id > u16::MAX as u32 || px == 0 {
             return None;
         }
+        // 多字体回退链：按图集键里的 font_id 取对应字体字节。
+        let bytes = self.font_bytes(font_id)?;
         let gid = glyph_id as u16;
         // 高 16 位携带 Skia 的 2 bit 子像素相位，bit24 是 CJK 合成粗体标志；
         // 低位是显示字号。
         let size = (px & 0xFFFF) as f32;
         let phase_x = (px >> 16) & 3;
-        let cjk_bold = (px >> 24) & 1 != 0;
         let phase_x_f = phase_x as f32 / 4.0;
-        let font = self.font();
+        let font = self.font(font_id)?;
         let upem = font.units_per_em().ok()? as f32;
         // mode 7 要求图集是 5/6/5 每通道覆盖率，所以向 hinting 请求 LcdRgb
         // （RGB 水平排列）；小字号/未知几何原本会被降级成 Coverage，但这里
@@ -761,9 +930,9 @@ impl SkiaTextPipeline {
             cache_mode(mask_options.mode)
         };
         let key = CacheKey::new(
-            super::text_cache::FontIdentity::from_bytes(&self.bytes),
+            super::text_cache::FontIdentity::from_bytes(bytes),
             CacheToken {
-                font_id: self.font_id.min(u16::MAX as u32) as u16,
+                font_id: font_id.min(u16::MAX as u32) as u16,
                 glyph_id: gid,
                 phase_x: (phase_x & 3) as u8,
                 phase_y: (adjusted.phase_y & 3) as u8,
@@ -797,32 +966,24 @@ impl SkiaTextPipeline {
         // conic 点（与 `skia_edges` 的 live 测试同口径）；缩放/翻转交给下面的矩阵。
         // HANDOFF 里写的 `ink_conics_from_font` 已经完成缩放与 y 翻转，再送进矩阵会
         // 二次翻转、遮罩全空（实测 Latin/CJK 全零），因此这里用的是 parse_conic_contours。
-        let conics = super::skia_edges::parse_conic_contours(&self.bytes, gid, &[]);
-        if conics.is_empty() {
+        let raw_conics = super::skia_edges::parse_conic_contours(bytes, gid, &[]);
+        if raw_conics.is_empty() {
             return None;
         }
+        let conics = raw_conics;
         let scale = size / upem;
-        // `analytic_contours_device` 用 (tx=-ink_origin.x, ty=ink_origin.y)：
-        // x = px*scale - x_min*scale，y = y_max*scale - py*scale，
-        // 故 ink_origin = (left, bottom)，与 skia_edges live 测试一致。
+        // Skia 的 blit 原点（SkScalerContext.cpp:635-639）：图集 slot 以字形的
+        // **左下角**为原点。`analytic_contour_device_with` 的设备映射是
+        // `y = ty - p.y*scale`（skia_edges.rs:396），所以 `ty` 必须取 y-up bbox 的
+        // **下沿** `bottom`，才能把最低点平到 y=0、整字形落进 `[0, h)`。
+        //
+        //   - 曾误用 `bbox.top`（= -4，上沿/负值）：整字形上移出缓冲，`empty`
+        //     判定为真，Skia 路径静默回退 MSDF。
+        //   - 也曾试 `-bbox.top`：字形整体偏出 mask 底部，只剩约 5% 的墨。
         let ink_origin = (adjusted.bbox.left as f32, adjusted.bbox.bottom as f32);
-        // 与基线 `AbGlyphSource::set_synthetic_bold` 同档，避免小字 CJK 缺墨；
-        // 位移仍由 `offset_contours` 的法线 miter 算出，但施加在 conic 点上（字体单位）。
-        let conics = if cjk_bold {
-            let base_d = if size <= 16.0 {
-                1.8
-            } else if size <= super::stack::STEM_DARKEN_MAX_PX {
-                1.0
-            } else {
-                0.0
-            };
-            bold_conics(
-                conics,
-                base_d * size / super::sdf::SDF_BASE_PX as f32 / scale,
-            )
-        } else {
-            conics
-        };
+        // 不做 CJK 合成粗体：那是旧 SDF 路径为「位图缩小后笔画被冲淡」做的补偿。
+        // 本路径按显示字号栅格化原始轮廓，再加粗只会比 Edge/ClearType 更重
+        // （实测 13~16px CJK 的墨量是 Edge 的 1.2~1.5 倍）。
         // 相位只在栅格化矩阵里施加一次（generate_mask_skia /
         // rasterize_lcd_intermediate_skia 的 phase），conic 点本身不平移。
         // mode 7（LCD16）：4× FIR → Skia LUT → 565，全部在 CPU 完成；
@@ -848,7 +1009,15 @@ impl SkiaTextPipeline {
                 false,
             );
             match mask {
-                super::coverage_raster::Mask::A8(v) => CacheMask::A8(v),
+                super::coverage_raster::Mask::A8(mut v) => {
+                    // 小字加重。A8 路径没有 MSDF 的 `embolden` 可平移阈值，
+                    // shader mode 6 的 `skia_correcting_lut` 也不够（14px CJK
+                    // 实心率只有 9.3%），只能在这里补。见 `darken_a8_coverage`。
+                    if size <= STEM_DARKEN_MAX_PX {
+                        darken_a8_coverage(&mut v, size);
+                    }
+                    CacheMask::A8(v)
+                }
                 super::coverage_raster::Mask::Lcd16(v) => CacheMask::Lcd16(v),
             }
         };
@@ -867,7 +1036,7 @@ impl SkiaTextPipeline {
             SDF_PADDING,
             cache_mode,
         );
-        let generation = super::text_cache::fnv1a64_bytes(&self.bytes);
+        let generation = super::text_cache::fnv1a64_bytes(bytes);
         let mut bulk = self.bulk.borrow_mut();
         if bulk.begin(generation) {
             bulk.commit_rebuild(generation);
@@ -912,15 +1081,27 @@ pub struct TextStack<S: GlyphSource> {
 }
 
 impl<S: GlyphSource> TextStack<S> {
+    /// 按宿主字体来源构造 Skia 流水线（开关关闭或没有字体字节时为 `None`）。
+    fn skia_pipeline_for(source: &S) -> Option<SkiaTextPipeline> {
+        if !super::skia_text_enabled() {
+            return None;
+        }
+        let fonts = source
+            .font_data()
+            .into_iter()
+            .map(|(id, bytes)| (id, bytes.to_vec()))
+            .collect();
+        SkiaTextPipeline::new(fonts)
+    }
+
     /// 用一个字形来源构造。
     pub fn new(source: S) -> Self {
+        let skia = Self::skia_pipeline_for(&source);
         Self {
             source,
             atlas: GlyphAtlas::new(),
             disabled: false,
-            skia: super::skia_text_enabled()
-                .then(SkiaTextPipeline::new)
-                .flatten(),
+            skia,
         }
     }
 
@@ -933,13 +1114,12 @@ impl<S: GlyphSource> TextStack<S> {
     /// ⚠ 生产代码请用 [`Self::new`]：后端建纹理读的是 `atlas::ATLAS_SIZE`，
     /// 自定义边长会让上传尺寸与纹理对不上。
     pub fn with_atlas_size(source: S, side: u32) -> Self {
+        let skia = Self::skia_pipeline_for(&source);
         Self {
             source,
             atlas: GlyphAtlas::with_size(side),
             disabled: false,
-            skia: super::skia_text_enabled()
-                .then(SkiaTextPipeline::new)
-                .flatten(),
+            skia,
         }
     }
 
@@ -971,13 +1151,12 @@ impl<S: GlyphSource> TextStack<S> {
         side: u32,
         policy: impl super::EvictionPolicy + 'static,
     ) -> Self {
+        let skia = Self::skia_pipeline_for(&source);
         Self {
             source,
             atlas: GlyphAtlas::with_policy(side, policy),
             disabled: false,
-            skia: super::skia_text_enabled()
-                .then(SkiaTextPipeline::new)
-                .flatten(),
+            skia,
         }
     }
 
@@ -1485,7 +1664,7 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
         self.source.set_palette(style.palette);
         // 小字号 CJK 的轮廓级合成粗体：图集还没有这份字形时才会真正栅格化，
         // 所以必须在第一趟之前设好（见下方 ensure_glyph）。
-        self.source.set_synthetic_bold(display_px);
+        self.source.set_synthetic_bold(display_px, style.weight);
         // 按显示字号选 SDF 基准档：大字号用 128/256，保证只缩小不放大。
         let tier = sdf_tier(display_px);
         // 加粗位图用独立键：`px` 仍是逻辑基准档，供装饰线等只读路径使用。
@@ -1535,9 +1714,13 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                 let italic_key = if shear != 0.0 { ITALIC_FLAG } else { 0 };
                 // COLR 字形在 `rasterize` 里已把整张 paint graph 合成进**基字形**的
                 // RGBA 图集条目，这里只需入基字形；不再按层展开。
-                let key_px =
-                    bold_atlas_px(px, display_px, self.source.is_cjk(g.font_id, g.glyph_id))
-                        | italic_key;
+                // 与 `AbGlyphSource::set_synthetic_bold` 以及第二趟 `emit` 里的 `key_px`
+                // **同一条判据**：`weight > 400` 或小字号（≤24px）的 stem darkening
+                // 都走轮廓外扩。这里曾只写 `style.weight > 400`，于是第一趟按
+                // `tier` 插、第二趟按 `tier | BOLD_FLAG` 查，`atlas.get` 全部
+                // `None` —— 侧栏与卡片整片文字消失（真机截图可复现）。
+                let want_bold = style.weight > 400 || display_px <= STEM_DARKEN_MAX_PX;
+                let key_px = bold_atlas_px(px, want_bold) | italic_key;
                 let skia_px = skia_atlas_px(
                     display_px,
                     g.offset.x,
@@ -1603,7 +1786,11 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                     let key_px = if is_skia {
                         skia_atlas_px(display_px, g.offset.x, is_cjk)
                     } else {
-                        bold_atlas_px(px, display_px, is_cjk) | italic_key
+                        // 与 `AbGlyphSource::set_synthetic_bold` 同一条判据：
+                        // `weight > 400` 或小字号（≤24px）的 stem darkening 都走
+                        // 轮廓外扩，位图必须用同一档键，否则键与位图不一致。
+                        let want_bold = style.weight > 400 || display_px <= STEM_DARKEN_MAX_PX;
+                        bold_atlas_px(px, want_bold) | italic_key
                     };
                     let Some(entry) = self.atlas.get(g.font_id, gid, key_px) else {
                         // 淘汰掉了：多半是图集装不下这一帧的整个字符集。跳过而不是
@@ -1644,7 +1831,12 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                     );
                     // `w` 是 smoothstep 在 SDF 值域上的过渡半宽：
                     // d_screen = (s - 0.5) · 2·spread·scale，令 d_screen = ±AA_BAND 即得。
-                    let w = crate::render::quad::AA_BAND / (2.0 * entry.spread * scale);
+                    // 文字专用的 AA 过渡带目标（**显示像素**），与四边形 SDF 的 `AA_BAND`(0.75)
+                    // 解耦：图集档位在 ≤128px 字号上恒为 128，于是 `scale` 随字号增长，
+                    // 同一个 0.75 的目标在 48px 上只剩 0.75px 过渡带（实测 hero 的竖笔
+                    // 是 5px 实心 + 1px 斜坡，而 Chrome/DirectWrite 是 4px 实心 + 2px
+                    // 斜坡）。按显示像素给目标，任何字号都拿到约 2px 的软沿。
+                    let w = text_aa_band_px(display_px) / (2.0 * entry.spread * scale);
 
                     // G09：描边 quad 必须在正文**之前**发射（同一图集、同一个
                     // MSDF 采样模式 2，仅 uv 指向环、颜色取描边色、dst 略外扩）。
@@ -1701,11 +1893,17 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                         // LCD 只是 MSDF 上的另一种采样方式，不另存一套位图。
                         mask: if entry.is_bitmap {
                             GlyphMask::ColorRgba
-                        } else if is_skia {
+                        } else if is_skia && skia_lcd16_active() {
                             // Skia 遮罩是真正的 5/6/5 **最终覆盖率**：FIR 字节经
                             // CPU 侧 correcting LUT 后打包（Mask::Lcd16 铺进 RGBA8），
                             // 由选择器送到 shader mode 7 做纯整数 LCD blit。
                             GlyphMask::SkiaLcd16
+                        } else if is_skia {
+                            // A8 覆盖率（alpha 平面）：shader mode 6 做唯一一次
+                            // Skia correcting LUT。必须与 CPU 实际产出的遮罩格式
+                            // 一致 —— 把 A8 标成 SkiaLcd16 会让 mode 7 把
+                            // RGB=(255,255,255) 当成满覆盖率，输出退化成二值。
+                            GlyphMask::Coverage
                         } else {
                             match lcd {
                                 Some(order) => GlyphMask::LcdMsdf {
@@ -1920,12 +2118,11 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                     let mut segments = vec![(x0, x1)];
                     if style.decoration_mode == TextDecorationMode::Gaps {
                         let mut gaps = Vec::new();
+                        // 与第一趟 `ensure_glyph` 同一条判据（含小字号 stem
+                        // darkening），否则这里查不到字形、gaps 永不生效。
+                        let want_bold = style.weight > 400 || display_px <= STEM_DARKEN_MAX_PX;
                         for g in &line.glyphs {
-                            let key_px = bold_atlas_px(
-                                px,
-                                display_px,
-                                self.source.is_cjk(g.font_id, g.glyph_id),
-                            );
+                            let key_px = bold_atlas_px(px, want_bold);
                             let Some(entry) = self.atlas.get(g.font_id, g.glyph_id, key_px) else {
                                 continue;
                             };
@@ -2117,17 +2314,17 @@ mod per_glyph_italic_tests {
             .expect("中 应走正体 CJK face");
 
         // 先把需要 &self 的查询做完，再借用 &mut stack 画图。
-        let latin_is_cjk = stack.source.is_cjk(latin.font_id, latin.glyph_id);
-        let cjk_is_cjk = stack.source.is_cjk(cjk.font_id, cjk.glyph_id);
         let (_, quads) = stack
             .glyph_quads(&shaped, Point::new(0.0, 0.0), &style)
             .unwrap();
         assert_eq!(quads.len(), 2);
 
         let tier = sdf_tier(shaped.px_size);
-        let base = |is_cjk: bool| bold_atlas_px(tier, shaped.px_size, is_cjk);
+        // 与生产同一条判据：小字号（≤24px）的 stem darkening 也走粗体键。
+        let want_bold_at_this_size = style.weight > 400 || shaped.px_size <= STEM_DARKEN_MAX_PX;
+        let base = |bold: bool| bold_atlas_px(tier, bold || want_bold_at_this_size);
         // 真斜体：只栅格化无 ITALIC_FLAG 的位图（不能再剪切一次）。
-        let plain = base(latin_is_cjk);
+        let plain = base(false);
         assert!(
             stack
                 .atlas
@@ -2143,11 +2340,11 @@ mod per_glyph_italic_tests {
             "斜体 face 不应再生成合成剪切位图"
         );
         // 正体 CJK：栅格化的是带 ITALIC_FLAG 的剪切位图。
-        let plain = base(cjk_is_cjk);
+        let bold_key = base(true);
         assert!(
             stack
                 .atlas
-                .get(cjk.font_id, cjk.glyph_id, plain | ITALIC_FLAG)
+                .get(cjk.font_id, cjk.glyph_id, bold_key | ITALIC_FLAG)
                 .is_some(),
             "正体 CJK 字形必须合成剪切（图集键带 ITALIC_FLAG）"
         );

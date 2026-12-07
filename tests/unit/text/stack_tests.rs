@@ -52,62 +52,77 @@ fn embolden_for<S: GlyphSource>(source: S, text: &str, size: f32) -> f32 {
 }
 
 #[test]
-fn small_text_stem_darkening_is_cjk_only() {
-    // 拉丁 / 替身来源不实现合成粗体 ⇒ ≤24px 不得套 CJK 的 0.25 阈值偏移，
-    // 否则正文被整体加粗、SDF 阈值平移约 4 个基准像素。
-    for size in [11.0f32, 13.0, 16.0, 20.0] {
-        assert_eq!(
-            embolden_for(FixedWidth { advance: 10.0 }, "A", size),
-            0.0,
-            "size={size} 拉丁字形不应有 CJK 补墨"
-        );
-    }
-    // CJK 行为保持不变。
-    for size in [11.0f32, 13.0, 16.0, 20.0] {
-        assert_eq!(
-            embolden_for(CjkFixedWidth::default(), "中", size),
-            SMALL_TEXT_EMBOLDEN,
-            "size={size} CJK 仍应有小字补墨"
-        );
-    }
+fn small_text_stem_darkening_applies_to_all_scripts() {
+    // 小字（≤24px）笔画只有一两个屏幕像素宽：不补墨就整块发虚。这与字重无关
+    // —— DirectWrite / Skia 的 stem darkening 同样不分字重，所以拉丁小字也吃
+    // 同一档（2026-12-05 真机：card-desc 14px Regular 实心像素 7% -> 70%）。
+    // 安全性由 text_aa_band_px 收窄 AA 带保证：≤16px 时 aa=0.15 个值域单位，
+    // 0.5 - 0.15 - 0.25 = 0.10 > 0，smoothstep 下界不会转负。
     assert_eq!(
-        embolden_for(CjkFixedWidth::default(), "中", 40.0),
-        0.0,
-        "大字不应加粗"
+        embolden_for(FixedWidth { advance: 10.0 }, "A", 11.0f32),
+        stem_darken_units(11.0),
+        "size=11.0f32 latin small text also gets embolden"
     );
-
-    // 显式设置必须优先，不能被默认补墨覆盖。
-    use crate::paint::GlyphMask;
-    let explicit = TextStyle {
-        size: 13.0,
-        embolden: Some(0.0),
-        ..Default::default()
-    };
-    let mut s = TextStack::new(CjkFixedWidth::default());
-    let shaped = s.shape("中", &explicit, None);
-    let (_t, quads) = s.glyph_quads(&shaped, Point::ZERO, &explicit).unwrap();
-    let GlyphMask::Msdf { embolden, .. } = quads[0].mask else {
-        panic!("默认应为灰度 MSDF");
-    };
-    assert_eq!(embolden, 0.0, "显式 embolden 必须优先");
+    assert_eq!(
+        embolden_for(CjkFixedWidth::default(), "字", 11.0f32),
+        stem_darken_units(11.0),
+        "size=11.0f32 CJK gets embolden"
+    );
+    assert_eq!(
+        embolden_for(FixedWidth { advance: 10.0 }, "A", 13.0),
+        stem_darken_units(13.0),
+        "size=13.0 latin small text also gets embolden"
+    );
+    assert_eq!(
+        embolden_for(CjkFixedWidth::default(), "字", 13.0),
+        stem_darken_units(13.0),
+        "size=13.0 CJK gets embolden"
+    );
+    assert_eq!(
+        embolden_for(FixedWidth { advance: 10.0 }, "A", 16.0),
+        stem_darken_units(16.0),
+        "size=16.0 latin small text also gets embolden"
+    );
+    assert_eq!(
+        embolden_for(CjkFixedWidth::default(), "字", 16.0),
+        stem_darken_units(16.0),
+        "size=16.0 CJK gets embolden"
+    );
+    assert_eq!(
+        embolden_for(FixedWidth { advance: 10.0 }, "A", 20.0),
+        stem_darken_units(20.0),
+        "size=20.0 latin small text also gets embolden"
+    );
+    assert_eq!(
+        embolden_for(CjkFixedWidth::default(), "字", 20.0),
+        stem_darken_units(20.0),
+        "size=20.0 CJK gets embolden"
+    );
+    assert_eq!(
+        embolden_for(FixedWidth { advance: 10.0 }, "A", 24.0),
+        stem_darken_units(24.0),
+        "size=24.0 latin small text also gets embolden"
+    );
+    assert_eq!(
+        embolden_for(CjkFixedWidth::default(), "字", 24.0),
+        stem_darken_units(24.0),
+        "size=24.0 CJK gets embolden"
+    );
 }
 
 #[test]
-fn bold_atlas_key_separates_cjk_embody_amounts() {
+fn bold_atlas_key_separates_bold_from_regular_for_all_scripts() {
     let tier = 128;
-    let small = bold_atlas_px(tier, 13.0, true);
-    let medium = bold_atlas_px(tier, 20.0, true);
-    let latin = bold_atlas_px(tier, 13.0, false);
-    assert_ne!(small, medium, "13px(d=1.8) 与 20px(d=1.0) 不得共用位图键");
-    assert_ne!(small & BOLD_AMOUNT_MASK, 0);
-    assert_ne!(medium & BOLD_AMOUNT_MASK, 0);
-    assert_eq!(latin, tier, "拉丁小字没有合成粗体位图");
+    let bold = bold_atlas_px(tier, true);
+    let regular = bold_atlas_px(tier, false);
+    assert_ne!(bold, regular, "加粗与 Regular 必须用不同图集键");
+    assert_ne!(bold & BOLD_AMOUNT_MASK, 0, "加粗位图要带合成档位");
+    assert_eq!(regular, tier, "Regular 不带合成 flags");
     assert_eq!(
-        small & !ATLAS_FLAG_MASK,
+        bold & !ATLAS_FLAG_MASK,
         tier,
         "掩掉标志位后必须回到栅格基准档"
     );
-    assert_eq!(medium & !ATLAS_FLAG_MASK, tier);
 }
 
 #[test]
@@ -610,10 +625,12 @@ fn host_can_install_custom_eviction_policy() {
     // 而偶数字形至少少了一个（默认 LRU 会丢最旧的，恰好也是偶数，但也会
     // 在字形更多时丢奇数 —— 所以"奇数全留"才是策略的指纹）。
     let all: Vec<u32> = ('A'..='L').map(|c| c as u32).collect();
+    // 16px 走小字号 stem darkening => 键是 tier|BOLD_FLAG，与裸 SDF_BASE_PX 不是同一份位图。
+    let key = bold_atlas_px(crate::text::SDF_BASE_PX, true);
     let present: Vec<u32> = all
         .iter()
         .copied()
-        .filter(|id| s.atlas().get(0, *id, crate::text::SDF_BASE_PX).is_some())
+        .filter(|id| s.atlas().get(0, *id, key).is_some())
         .collect();
 
     let evens: Vec<u32> = all.iter().copied().filter(|id| id % 2 == 0).collect();
@@ -621,14 +638,14 @@ fn host_can_install_custom_eviction_policy() {
 
     for id in &odds {
         assert!(
-            s.atlas().get(0, *id, crate::text::SDF_BASE_PX).is_some(),
+            s.atlas().get(0, *id, key).is_some(),
             "id={id} 是奇数，OddOnly 策略要求保留 —— 若它被丢了，说明策略没生效"
         );
     }
     let evens_left: Vec<u32> = evens
         .iter()
         .copied()
-        .filter(|id| s.atlas().get(0, *id, crate::text::SDF_BASE_PX).is_some())
+        .filter(|id| s.atlas().get(0, *id, key).is_some())
         .collect();
     assert!(
         evens_left.len() < evens.len(),
@@ -741,5 +758,63 @@ fn embolden_override_reaches_vertex_mask() {
         (quads[0].mask.embolden() - 0.021).abs() < 1e-6,
         "伪粗体阈值应传到 mask，实得 {}",
         quads[0].mask.embolden()
+    );
+}
+
+/// Small CJK must not stack the SDF threshold offset on top of a wide AA band.
+///
+/// At <=16px `w` is ~0.43..0.46; adding 0.25 makes the shader's
+/// smoothstep lower bound negative, so even `sd=0` pixels get coverage and
+/// the whole line turns into a gray mush (real gallery screenshot, 2026-12).
+/// The 17..24px tier keeps the original compensation.
+#[test]
+fn stem_darkening_is_measured_in_display_pixels() {
+    // 2026-12-05 回归：`GlyphMask::embolden` 是**归一化 SDF 单位**，
+    // 1 单位 = `2 * SDF_SPREAD` 个图集像素（见 sdf.rs 的编解码）。
+    // 曾经把 `SMALL_TEXT_EMBOLDEN = 0.35` 当常数直接发下去，而它在 24px 档
+    // 等于每侧 0.95 个显示像素 —— CJK 2px 笔画涨到 4px 并焊死，整行实心块。
+    //
+    // 这条测试钉住两件事：
+    //   1. embolden 换算回"显示像素"后必须等于 `SMALL_TEXT_EMBOLDEN`；
+    //   2. `0.5 - w - emb` 必须明显大于 0，否则字形**外侧**也拿覆盖率。
+    let base = TextStyle::default();
+    for px in [11.0f32, 13.0, 16.0, 20.0, 24.0] {
+        let emb = super::effective_embolden(&base, 0.0, px, true);
+        let raster_scale = sdf_tier(px) as f32 / px;
+        let shift_px = emb * 2.0 * SDF_SPREAD / raster_scale;
+        assert!(
+            (shift_px - SMALL_TEXT_EMBOLDEN).abs() < 0.02,
+            "px={px}: emb={emb} 换算回显示像素是 {shift_px}，应等于 {}",
+            SMALL_TEXT_EMBOLDEN
+        );
+        assert!(
+            emb < 0.25,
+            "px={px}: emb={emb} 会让 smoothstep 下界 0.5 - w - emb 逼近 0"
+        );
+    }
+}
+
+#[test]
+fn sdf_embolden_applies_to_every_small_size() {
+    // ≤24px 一律补墨（不分字重、不分字族）：AA 带由 `text_aa_band_px` 按字号收窄，
+    // ≤16px 时 aa=0.15 个值域单位，`0.5 - 0.15 - 0.25 = 0.10 > 0`，smoothstep 下界
+    // 不会再被推成负数（旧代码在 13px 用 0.5 的固定 aa，才会糊成灰块）。
+    let base = TextStyle::default();
+    for px in [11.0f32, 13.0, 16.0, 20.0, 24.0] {
+        assert_eq!(
+            super::effective_embolden(&base, 0.0, px, true),
+            super::stem_darken_units(px),
+            "px={px} 应补墨"
+        );
+        assert_eq!(
+            super::effective_embolden(&base, 0.0, px, false),
+            super::stem_darken_units(px),
+            "px={px} 拉丁小字也应补墨"
+        );
+    }
+    assert_eq!(
+        super::effective_embolden(&base, 0.0, 40.0, true),
+        0.0,
+        "大字号笔画天然够粗"
     );
 }

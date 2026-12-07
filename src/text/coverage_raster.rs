@@ -1173,6 +1173,14 @@ pub fn rasterize_a8_fixed_with_mode(
     if y_min > y_max || edges.is_empty() {
         return area.iter().map(|_| 0u8).collect();
     }
+    // 同一条**有向边**可能被轮廓走了两遍（conic 在极值点附近折返、闭合点重复）。
+    // 它会让绕数在该处翻倍，把字形内孔（e / p 的碗形）误判成实心区域。
+    // Skia 的边构建器是 Y 单调且按扫描线排序的，不会产生这种重叠边；这里在
+    // 走线之前做一次精确去重，恢复「每个几何边界只计一次」的绕数语义。
+    edges.sort_unstable_by(|p, q| {
+        (p.0[1], p.0[0], p.1[1], p.1[0]).cmp(&(q.0[1], q.0[0], q.1[1], q.1[0]))
+    });
+    edges.dedup();
     let y_begin = (y_min / FIXED_ONE).max(0);
     let y_end_exclusive = ((y_max + FIXED_ONE - 1) / FIXED_ONE).min(height as Fixed);
     let mut y = y_begin;

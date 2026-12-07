@@ -193,12 +193,20 @@ impl FontSet {
     fn select(&self, text: &str, style: &TextStyle) -> usize {
         let mut best = 0usize;
         let mut best_score = i32::MIN;
+        let wants_cjk = text.chars().any(is_cjk_char);
         for (i, slot) in self.fonts.iter().enumerate() {
             let covered = text.chars().any(|ch| Self::has_glyph(&slot.source, ch));
             if !covered {
                 continue;
             }
             let mut score = 0i32;
+            // 书写系统优先于字重：拉丁文本不该被「字重更近」的 CJK 字体抢走
+            // （雅黑也含拉丁字形，不看这一项时 600 字重的拉丁会选中雅黑粗体）。
+            // CJK 文本反过来优先覆盖汉字的字体。
+            let covers_cjk = Self::has_glyph(&slot.source, '汉');
+            if wants_cjk == covers_cjk {
+                score += 1_000;
+            }
             match &style.family {
                 Some(f) => {
                     let f = f.to_ascii_lowercase();
@@ -334,11 +342,11 @@ impl GlyphSource for FontSet {
         }
     }
 
-    fn set_synthetic_bold(&mut self, display_px: f32) {
+    fn set_synthetic_bold(&mut self, display_px: f32, weight: u16) {
         // 宿主（zephyra-fx）默认用 FontSet 而不是单字体 TextStack，所以合成粗体
         // 必须在这里转给每一份底层来源，否则 15px CJK 完全走不到那条路径。
         for slot in &mut self.fonts {
-            slot.source.set_synthetic_bold(display_px);
+            slot.source.set_synthetic_bold(display_px, weight);
         }
     }
 
@@ -448,6 +456,13 @@ impl GlyphSource for FontSet {
     fn font_id(&self) -> u32 {
         self.fonts.first().map(|s| s.source.font_id()).unwrap_or(0)
     }
+
+    fn font_data(&self) -> Vec<(u32, &[u8])> {
+        self.fonts
+            .iter()
+            .map(|s| (s.source.font_id(), s.source.font_bytes()))
+            .collect()
+    }
 }
 
 /// 多字体文本栈：从指定文件 + emoji 字体构造。
@@ -505,6 +520,20 @@ const EMOJI_CANDIDATES: &[&str] = &[
     "C:\\Windows\\Fonts\\seguiemj.ttf",
     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
 ];
+
+/// 是否是 CJK 统一表意文字及其标点（只用于字体选择，不用于排版）。
+fn is_cjk_char(ch: char) -> bool {
+    matches!(ch as u32,
+        0x2E80..=0x2FDF   // 部首
+        | 0x3000..=0x303F // CJK 标点
+        | 0x3040..=0x30FF // 假名
+        | 0x3400..=0x4DBF // 扩展 A
+        | 0x4E00..=0x9FFF // 基本区
+        | 0xF900..=0xFAFF // 兼容表意
+        | 0xFF00..=0xFFEF // 全角
+        | 0x20000..=0x3FFFF // 扩展 B+
+    )
+}
 
 fn family_from_path(path: &str) -> String {
     std::path::Path::new(path)

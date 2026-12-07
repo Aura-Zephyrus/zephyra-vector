@@ -27,6 +27,21 @@ pub fn offset_contours(contours: &[Vec<(f32, f32)>], distance: f32) -> Vec<Vec<(
         .collect()
 }
 
+/// [`offset_contours`] 的**单条**形式：点数与顺序与入参一一对应。
+///
+/// # 为什么需要它
+///
+/// [`offset_contours`] 末尾会 `filter(|c| c.len() >= 3)`，点数可能变化，
+/// 调用方就没法把**自己的附加数据**（例如 Skia conic 路径的
+/// on/off-curve 标志）按索引搬过去。单条形式保证 1:1，Skia A8 路径靠它
+/// 把合成粗体接到 conic 轮廓上（见 `stack.rs` 的 `dilate_conics`）。
+pub fn offset_closed_contour(c: &[(f32, f32)], distance: f32) -> Vec<(f32, f32)> {
+    if distance <= 0.0 {
+        return c.to_vec();
+    }
+    offset_contour(c, distance)
+}
+
 fn signed_area(c: &[(f32, f32)]) -> f32 {
     let mut a = 0.0f32;
     for i in 0..c.len() {

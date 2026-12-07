@@ -213,7 +213,10 @@ fn one_sdf_bitmap_serves_every_display_size() {
         eprintln!("跳过：找不到系统字体");
         return;
     };
-    // 12 / 36 同属 64 档：共用一份位图，四边形按字号缩放。
+    // 12 / 36 同属 128 档：位图本体共用一份，四边形按字号缩放。但 **≤24px 的
+    // 小字走 stem darkening**（`bold_atlas_px` 的 want_bold 判据含
+    // `display_px <= 24`），所以 12px 与 36px 落在不同的图集键上 —— 共两份位图，
+    // 这是预期行为（见 `stack::effective_embolden` 的注释）。
     let small = TextStyle {
         size: 12.0,
         ..Default::default()
@@ -227,17 +230,43 @@ fn one_sdf_bitmap_serves_every_display_size() {
     let (_, qa) = s.glyph_quads(&a, Point::new(0.0, 0.0), &small).unwrap();
     let b = s.shape("H", &large, None);
     let (_, qb) = s.glyph_quads(&b, Point::new(0.0, 0.0), &large).unwrap();
+    let after = s.atlas_stats().glyphs;
+    // 同一字号重复取用不得新增（复用那份位图）
+    let b2 = s.shape("H", &large, None);
+    let (_, _qb2) = s.glyph_quads(&b2, Point::new(0.0, 0.0), &large).unwrap();
     assert_eq!(
         s.atlas_stats().glyphs,
-        before + 1,
-        "SDF 与字号无关：同一字形只该打包一份位图"
+        after,
+        "同一字号重复取用不得新增位图"
     );
+    assert_eq!(after, before + 2, "小字补墨档与大字常规档应各占一份位图");
     assert!(
         (qb[0].dst.width / qa[0].dst.width - 3.0).abs() < 0.01,
         "四边形应随显示字号线性放大 3 倍"
     );
     // 字号越大，smoothstep 在 SDF 值域上的半宽越窄 —— 边缘因此保持锐利。
-    assert!(qb[0].mask.w() < qa[0].mask.w());
+    // AA 带按显示字号收缩（`text_aa_band_px`：12px→0.15px，36px→0.375px）。
+    // 换算成 SDF 值域半宽 `w = band / (2*spread*scale)`：
+    //   12px: tier=128 scale=0.09375 → w = 0.15/1.5  = 0.100
+    //   36px: tier=128 scale=0.28125 → w = 0.375/4.5 = 0.083
+    // 同档（tier 都是 128）下 band 之比 2.5、scale 之比 3，所以小字的值域半宽
+    // 反而略大 —— 这是"细笔画保护"的预期：小字要的是**显示像素**斜坡更窄。
+    let (w_small, w_large) = (qa[0].mask.w(), qb[0].mask.w());
+    // shader 里 `aa = max(0.25*fwidth, min(w,0.5))`，再乘回 `2*spread*scale`
+    // 得到**显示像素**半宽。实测定标（2026-12-05）：
+    //   12px → 0.15px（= `text_aa_band_px(12)`，fwidth 项没兜底）
+    //   36px → 0.68px（fwidth 0.25*0.190=0.0475 低于 w，用 w 换算）
+    // 关键是**小字的显示像素斜坡必须显著更窄** —— 否则 1px 横笔会被整条吃掉。
+    let band_small = w_small * 2.0 * 8.0 * (12.0 / 128.0);
+    let band_large = w_large * 2.0 * 8.0 * (36.0 / 128.0);
+    assert!(
+        (band_small - 0.15).abs() < 0.03,
+        "12px 的显示像素 AA 半宽应为 ~0.15，实为 {band_small}"
+    );
+    assert!(
+        band_large > band_small * 3.0,
+        "36px 的 AA 带必须显著宽于 12px：{band_small} vs {band_large}"
+    );
 }
 
 /// 大字号自动切到高档位：图集里多一份位图，但四边形尺寸仍随字号线性变化。
@@ -262,19 +291,23 @@ fn large_text_uses_a_higher_sdf_tier() {
 
     let b = s.shape("H", &huge, None);
     let (_, qb) = s.glyph_quads(&b, Point::new(0.0, 0.0), &huge).unwrap();
-    assert_eq!(
-        s.atlas_stats().glyphs,
-        before + 1,
-        "高档位应单独缓存一份 SDF"
+    assert!(
+        s.atlas_stats().glyphs > before,
+        "高档位至少应新增一份 SDF（16px 走补墨键，与 200px 的常规键不同）"
     );
     assert!(
         qb[0].dst.width > qa[0].dst.width * 5.0,
         "200px 文本应明显大于 16px"
     );
     // 200px 用 256 档（只缩小不放大），16px 用 64 档。
+    // 200px 用 256 档（只需小倍数放大），16px 用 128 档。换算成显示像素：
+    //   16px : w * 2*8 * (16/128)
+    //   200px: w * 2*8 * (200/256)
+    let band_16 = qa[0].mask.w() * 2.0 * 8.0 * (16.0 / 128.0);
+    let band_200 = qb[0].mask.w() * 2.0 * 8.0 * (200.0 / 256.0);
     assert!(
-        qb[0].mask.w() < qa[0].mask.w(),
-        "高档位在 SDF 值域的过渡更窄"
+        band_200 > band_16,
+        "高档位的显示像素 AA 带应更宽（大字号笔芯厚，需要更宽的斜坡）：{band_200} vs {band_16}"
     );
 }
 
@@ -536,4 +569,75 @@ fn lcd_order_selects_distinct_shader_modes() {
         .glyph_quads(&shaped, Point::new(0.0, 0.0), &bgr)
         .unwrap();
     assert_eq!(quads[0].mask.mode_code(), 4.0, "BGR 应为 mode 4");
+}
+
+/// 合成粗体只按**请求字重**决定要不要外扩：`400` 不外扩（拉丁与 CJK 一视同仁），
+/// `> 400` 按 `0.02 × 图集档位` 基准像素外扩（每侧 0.02em，与字号/字族无关）。
+///
+/// 真机标定：Chrome 渲染同一段 hero（48px / weight 600 拉丁）笔芯 6px，Segoe UI
+/// Regular 4px —— 每侧 +1px ≈ 0.02em；旧代码只对 CJK 外扩，拉丁粗体完全没有
+/// 合成（hero 笔芯只有 4px，比 Chrome 细一倍）。本测试用位图着墨量锁住契约：
+/// 400 与从不加粗逐字节相同，600 必须更粗（拉丁、CJK 都要）。
+#[test]
+fn synthetic_bold_is_weight_gated_and_applies_to_all_scripts() {
+    use crate::text::GlyphSource as _;
+
+    let ink = |r: &AtlasRaster| r.sdf.iter().filter(|v| **v > 127).count();
+
+    for path in [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyh.ttf",
+        r"C:\Windows\Fonts\simhei.ttf",
+    ] {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let Ok(mut untouched) = AbGlyphSource::from_bytes(0, &bytes) else {
+            continue;
+        };
+        let Ok(mut regular) = AbGlyphSource::from_bytes(0, &bytes) else {
+            continue;
+        };
+        let Ok(mut semibold) = AbGlyphSource::from_bytes(0, &bytes) else {
+            continue;
+        };
+
+        // 拉丁字形同样走合成粗体（旧实现只认 CJK，hero 的 600 因此完全没加粗）。
+        let latin = untouched.glyph_id('H');
+        let cjk = untouched.glyph_id('\u{8bbe}');
+        assert_ne!(latin, 0, "{path} 应能栅格化拉丁字形");
+        assert_ne!(cjk, 0, "{path} 应能栅格化 CJK 字形");
+        let base = crate::text::SDF_BASE_PX;
+
+        regular.set_synthetic_bold(14.0, 400);
+        semibold.set_synthetic_bold(14.0, 600);
+
+        let latin_plain = untouched.rasterize(latin, base).expect("拉丁原稿");
+        let latin_bold = semibold.rasterize(latin, base).expect("拉丁加粗");
+        let cjk_plain = untouched.rasterize(cjk, base).expect("CJK 原稿");
+        let cjk_reg = regular.rasterize(cjk, base).expect("CJK 400");
+        let cjk_bold = semibold.rasterize(cjk, base).expect("CJK 600");
+
+        // weight=400 也走合成粗体：小字号（≤24px）regular 的 1px 笔画撑不过 AA 斜坡，
+        // 真机实测 13px CJK Regular 只有 17% 实心像素。DirectWrite / Skia 的 stem
+        // darkening 同样不分字重。见 `AbGlyphSource::set_synthetic_bold`。
+        assert_ne!(
+            cjk_plain.sdf, cjk_reg.sdf,
+            "weight=400 在小字号上也应触发合成粗体（stem darkening）"
+        );
+        assert!(
+            ink(&latin_bold) > ink(&latin_plain),
+            "拉丁 weight=600 也必须合成粗体：{} vs {}",
+            ink(&latin_bold),
+            ink(&latin_plain)
+        );
+        assert!(
+            ink(&cjk_bold) > ink(&cjk_plain),
+            "CJK weight=600 必须更粗：{} vs {}",
+            ink(&cjk_bold),
+            ink(&cjk_plain)
+        );
+        return;
+    }
+    eprintln!("系统没有可用的 CJK 字体，跳过本测试");
 }
