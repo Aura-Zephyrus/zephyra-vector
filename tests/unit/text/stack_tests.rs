@@ -52,61 +52,28 @@ fn embolden_for<S: GlyphSource>(source: S, text: &str, size: f32) -> f32 {
 }
 
 #[test]
-fn small_text_stem_darkening_applies_to_all_scripts() {
-    // 小字（≤24px）笔画只有一两个屏幕像素宽：不补墨就整块发虚。这与字重无关
-    // —— DirectWrite / Skia 的 stem darkening 同样不分字重，所以拉丁小字也吃
-    // 同一档（2026-12-05 真机：card-desc 14px Regular 实心像素 7% -> 70%）。
-    // 安全性由 text_aa_band_px 收窄 AA 带保证：≤16px 时 aa=0.15 个值域单位，
-    // 0.5 - 0.15 - 0.25 = 0.10 > 0，smoothstep 下界不会转负。
+fn small_text_stem_darkening_applies_to_cjk_only() {
+    // 2026-12-09 恢复 Dec-5 行为：小字补墨只补 CJK、原值 SMALL_TEXT_EMBOLDEN
+    // 下发。拉丁小字不补 —— 拉丁有 x-height 内的实芯，而 CJK 的 1px 横笔在
+    // 13px 只有 ~17% 实心覆盖（真机实测），DirectWrite/ClearType 的 stem
+    // darkening 正对应此事。`45c8b07` 的「全字族 + raster_scale 归一化」是
+    // 同一轮观感回归的一部分，一并回退（理由见 `SMALL_TEXT_EMBOLDEN` 文档）。
+    for px in [11.0f32, 13.0, 16.0, 20.0, 24.0] {
+        assert_eq!(
+            embolden_for(CjkFixedWidth::default(), "字", px),
+            SMALL_TEXT_EMBOLDEN,
+            "px={px} CJK 小字补墨（原值下发）"
+        );
+        assert_eq!(
+            embolden_for(FixedWidth { advance: 10.0 }, "A", px),
+            0.0,
+            "px={px} 拉丁小字不补墨（Dec-5 行为）"
+        );
+    }
     assert_eq!(
-        embolden_for(FixedWidth { advance: 10.0 }, "A", 11.0f32),
-        stem_darken_units(11.0),
-        "size=11.0f32 latin small text also gets embolden"
-    );
-    assert_eq!(
-        embolden_for(CjkFixedWidth::default(), "字", 11.0f32),
-        stem_darken_units(11.0),
-        "size=11.0f32 CJK gets embolden"
-    );
-    assert_eq!(
-        embolden_for(FixedWidth { advance: 10.0 }, "A", 13.0),
-        stem_darken_units(13.0),
-        "size=13.0 latin small text also gets embolden"
-    );
-    assert_eq!(
-        embolden_for(CjkFixedWidth::default(), "字", 13.0),
-        stem_darken_units(13.0),
-        "size=13.0 CJK gets embolden"
-    );
-    assert_eq!(
-        embolden_for(FixedWidth { advance: 10.0 }, "A", 16.0),
-        stem_darken_units(16.0),
-        "size=16.0 latin small text also gets embolden"
-    );
-    assert_eq!(
-        embolden_for(CjkFixedWidth::default(), "字", 16.0),
-        stem_darken_units(16.0),
-        "size=16.0 CJK gets embolden"
-    );
-    assert_eq!(
-        embolden_for(FixedWidth { advance: 10.0 }, "A", 20.0),
-        stem_darken_units(20.0),
-        "size=20.0 latin small text also gets embolden"
-    );
-    assert_eq!(
-        embolden_for(CjkFixedWidth::default(), "字", 20.0),
-        stem_darken_units(20.0),
-        "size=20.0 CJK gets embolden"
-    );
-    assert_eq!(
-        embolden_for(FixedWidth { advance: 10.0 }, "A", 24.0),
-        stem_darken_units(24.0),
-        "size=24.0 latin small text also gets embolden"
-    );
-    assert_eq!(
-        embolden_for(CjkFixedWidth::default(), "字", 24.0),
-        stem_darken_units(24.0),
-        "size=24.0 CJK gets embolden"
+        embolden_for(CjkFixedWidth::default(), "字", 40.0),
+        0.0,
+        "超过 24px 笔画天然够粗"
     );
 }
 
@@ -760,61 +727,54 @@ fn embolden_override_reaches_vertex_mask() {
         quads[0].mask.embolden()
     );
 }
-
-/// Small CJK must not stack the SDF threshold offset on top of a wide AA band.
-///
-/// At <=16px `w` is ~0.43..0.46; adding 0.25 makes the shader's
-/// smoothstep lower bound negative, so even `sd=0` pixels get coverage and
-/// the whole line turns into a gray mush (real gallery screenshot, 2026-12).
-/// The 17..24px tier keeps the original compensation.
+/// The restored stem darkening is a raw constant for CJK only, and its safety
+/// comes from the `w <= 0.25` cap, not from a per-size normalization.
 #[test]
-fn stem_darkening_is_measured_in_display_pixels() {
-    // 2026-12-05 回归：`GlyphMask::embolden` 是**归一化 SDF 单位**，
-    // 1 单位 = `2 * SDF_SPREAD` 个图集像素（见 sdf.rs 的编解码）。
-    // 曾经把 `SMALL_TEXT_EMBOLDEN = 0.35` 当常数直接发下去，而它在 24px 档
-    // 等于每侧 0.95 个显示像素 —— CJK 2px 笔画涨到 4px 并焊死，整行实心块。
+fn stem_darkening_is_a_raw_cjk_constant() {
+    // 2026-12-09 恢复 Dec-5 行为：原值下发（`45c8b07` 曾改成按 raster_scale
+    // 归一化的 `stem_darken_units`，是同一轮观感回归的一部分）。
     //
-    // 这条测试钉住两件事：
-    //   1. embolden 换算回"显示像素"后必须等于 `SMALL_TEXT_EMBOLDEN`；
-    //   2. `0.5 - w - emb` 必须明显大于 0，否则字形**外侧**也拿覆盖率。
+    // 安全边界（2026-12 真机回归的教训）：`0.5 - aa - emb` 不能转负。13px 时
+    // 固定 AA 带会把 w 推到 0.46，靠 emit 侧的 `.min(0.25)` 钉住 aa = 0.25，
+    // `0.5 - 0.25 - 0.25 = 0` 恰好不转负；上限一旦回到 0.5，整行糊成灰块。
     let base = TextStyle::default();
     for px in [11.0f32, 13.0, 16.0, 20.0, 24.0] {
         let emb = super::effective_embolden(&base, 0.0, px, true);
-        let raster_scale = sdf_tier(px) as f32 / px;
-        let shift_px = emb * 2.0 * SDF_SPREAD / raster_scale;
+        assert_eq!(emb, SMALL_TEXT_EMBOLDEN, "px={px} CJK 拿原值");
+        // 复刻 emit 侧：固定 AA 带 → w = band / (2·spread·scale)，再钉 0.25。
+        let scale = px / sdf_tier(px) as f32;
+        let w = (super::text_aa_band_px(px) / (2.0 * SDF_SPREAD * scale)).min(0.25);
         assert!(
-            (shift_px - SMALL_TEXT_EMBOLDEN).abs() < 0.02,
-            "px={px}: emb={emb} 换算回显示像素是 {shift_px}，应等于 {}",
-            SMALL_TEXT_EMBOLDEN
-        );
-        assert!(
-            emb < 0.25,
-            "px={px}: emb={emb} 会让 smoothstep 下界 0.5 - w - emb 逼近 0"
-        );
-    }
-}
-
-#[test]
-fn sdf_embolden_applies_to_every_small_size() {
-    // ≤24px 一律补墨（不分字重、不分字族）：AA 带由 `text_aa_band_px` 按字号收窄，
-    // ≤16px 时 aa=0.15 个值域单位，`0.5 - 0.15 - 0.25 = 0.10 > 0`，smoothstep 下界
-    // 不会再被推成负数（旧代码在 13px 用 0.5 的固定 aa，才会糊成灰块）。
-    let base = TextStyle::default();
-    for px in [11.0f32, 13.0, 16.0, 20.0, 24.0] {
-        assert_eq!(
-            super::effective_embolden(&base, 0.0, px, true),
-            super::stem_darken_units(px),
-            "px={px} 应补墨"
-        );
-        assert_eq!(
-            super::effective_embolden(&base, 0.0, px, false),
-            super::stem_darken_units(px),
-            "px={px} 拉丁小字也应补墨"
+            0.5 - w - emb >= -1e-6,
+            "px={px}: w={w} emb={emb} 会让 smoothstep 下界 0.5 - w - emb 转负"
         );
     }
     assert_eq!(
         super::effective_embolden(&base, 0.0, 40.0, true),
         0.0,
-        "大字号笔画天然够粗"
+        "大字号不补墨"
+    );
+}
+#[test]
+fn stem_darkening_applies_to_cjk_only() {
+    // 2026-12-09：只补 CJK（Dec-5 行为）。拉丁小字不补 —— `45c8b07` 曾把拉丁
+    // 也纳入归一化补墨，是同一轮观感回归的一部分，一并回退。
+    let base = TextStyle::default();
+    for px in [11.0f32, 13.0, 16.0, 20.0, 24.0] {
+        assert_eq!(
+            super::effective_embolden(&base, 0.0, px, true),
+            SMALL_TEXT_EMBOLDEN,
+            "px={px} CJK 应补墨"
+        );
+        assert_eq!(
+            super::effective_embolden(&base, 0.0, px, false),
+            0.0,
+            "px={px} 拉丁小字不补"
+        );
+    }
+    assert_eq!(
+        super::effective_embolden(&base, 0.0, 40.0, true),
+        0.0,
+        "大字号不补墨"
     );
 }

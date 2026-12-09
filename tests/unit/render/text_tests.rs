@@ -234,38 +234,38 @@ fn one_sdf_bitmap_serves_every_display_size() {
     // 同一字号重复取用不得新增（复用那份位图）
     let b2 = s.shape("H", &large, None);
     let (_, _qb2) = s.glyph_quads(&b2, Point::new(0.0, 0.0), &large).unwrap();
+    assert_eq!(after, before + 2, "小字补墨合成粗体占位应占一个位图");
     assert_eq!(
         s.atlas_stats().glyphs,
         after,
         "同一字号重复取用不得新增位图"
     );
-    assert_eq!(after, before + 2, "小字补墨档与大字常规档应各占一份位图");
     assert!(
         (qb[0].dst.width / qa[0].dst.width - 3.0).abs() < 0.01,
-        "四边形应随显示字号线性放大 3 倍"
+        "字形应随显示字号线性放大 3 倍"
     );
-    // 字号越大，smoothstep 在 SDF 值域上的半宽越窄 —— 边缘因此保持锐利。
-    // AA 带按显示字号收缩（`text_aa_band_px`：12px→0.15px，36px→0.375px）。
-    // 换算成 SDF 值域半宽 `w = band / (2*spread*scale)`：
-    //   12px: tier=128 scale=0.09375 → w = 0.15/1.5  = 0.100
-    //   36px: tier=128 scale=0.28125 → w = 0.375/4.5 = 0.083
-    // 同档（tier 都是 128）下 band 之比 2.5、scale 之比 3，所以小字的值域半宽
-    // 反而略大 —— 这是"细笔画保护"的预期：小字要的是**显示像素**斜坡更窄。
+    // 2026-12-09 恢复 Dec-5 AA 制度后的期望（`text_aa_band_px` 固定 0.75）：
+    //   raw band = 0.75（全字号一致），w = 0.75 / (2·spread·scale)
+    //   12px: tier=128 scale=0.09375 → raw w = 0.5  → 撞 0.25 上限 → w = 0.25
+    //   36px: tier=128 scale=0.28125 → raw w = 0.1667 → 不上限  → w = 0.1667
+    // 显示像素带宽 = w · 2·spread·scale：
+    //   12px → 0.375（= 0.25 上限 × 1.5，Dec-5 着色器 `min(w, 0.25)` 折到 CPU 侧）
+    //   36px → 0.75（= 固定 AA_BAND 原样透出）
+    // 小字的收窄从此来自**上限**而不是缩放曲线（`45c8b07` 的曲线是观感回归源）。
     let (w_small, w_large) = (qa[0].mask.w(), qb[0].mask.w());
-    // shader 里 `aa = max(0.25*fwidth, min(w,0.5))`，再乘回 `2*spread*scale`
-    // 得到**显示像素**半宽。实测定标（2026-12-05）：
-    //   12px → 0.15px（= `text_aa_band_px(12)`，fwidth 项没兜底）
-    //   36px → 0.68px（fwidth 0.25*0.190=0.0475 低于 w，用 w 换算）
-    // 关键是**小字的显示像素斜坡必须显著更窄** —— 否则 1px 横笔会被整条吃掉。
     let band_small = w_small * 2.0 * 8.0 * (12.0 / 128.0);
     let band_large = w_large * 2.0 * 8.0 * (36.0 / 128.0);
     assert!(
-        (band_small - 0.15).abs() < 0.03,
-        "12px 的显示像素 AA 半宽应为 ~0.15，实为 {band_small}"
+        (band_small - 0.375).abs() < 0.03,
+        "12px 显示带宽应由 0.25 上限决定（~0.375），实为 {band_small}"
     );
     assert!(
-        band_large > band_small * 3.0,
-        "36px 的 AA 带必须显著宽于 12px：{band_small} vs {band_large}"
+        (band_large - crate::render::quad::AA_BAND).abs() < 0.03,
+        "36px 不上限，带宽 = 固定 AA_BAND(0.75)，实为 {band_large}"
+    );
+    assert!(
+        band_large > band_small,
+        "上限收窄小字后 36px 带宽仍应更宽：{band_small} vs {band_large}"
     );
 }
 

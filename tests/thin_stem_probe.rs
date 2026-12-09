@@ -40,14 +40,21 @@ fn embolden_for(want: u16) -> f32 {
 }
 
 /// 复刻 `stack::effective_embolden` 的当前实现（私有，探针里对齐逻辑）。
-fn effective_embolden(style: &TextStyle, glyph_embolden: f32, display_px: f32) -> f32 {
+///
+/// 2026-12-09 恢复 Dec-5 行为：只补 CJK、原值 SMALL_TEXT_EMBOLDEN。
+fn effective_embolden(
+    style: &TextStyle,
+    glyph_embolden: f32,
+    display_px: f32,
+    is_cjk: bool,
+) -> f32 {
     if let Some(v) = style.embolden {
         return v;
     }
     if glyph_embolden != 0.0 || display_px > STEM_DARKEN_MAX_PX {
         return glyph_embolden;
     }
-    if display_px <= STEM_DARKEN_MAX_PX {
+    if is_cjk {
         0.25
     } else {
         0.0
@@ -69,8 +76,9 @@ fn thin_stem_probe() {
         };
         // production: embolden_for → g.embolden
         let glyph_emb = embolden_for(weight);
-        // production: effective_embolden
-        let eff = effective_embolden(&style, glyph_emb, display_px);
+        // production: effective_embolden（is_cjk 与 emit 侧同判据）
+        let is_cjk = (ch as u32) >= 0x2E80;
+        let eff = effective_embolden(&style, glyph_emb, display_px, is_cjk);
         // production: set_synthetic_bold（几何外扩）
         src.set_synthetic_bold(display_px, weight);
         let gid = src
@@ -82,7 +90,9 @@ fn thin_stem_probe() {
         let r = src.rasterize(gid, sdf_tier(display_px)).expect("rasterize");
         let scale = display_px / r.base_px;
         let band = text_aa_band_px(display_px);
-        let w = band / (2.0 * r.spread * scale);
+        // 2026-12-09：emit 侧把 Dec-5 着色器上限 min(w, 0.25) 折到了 CPU，
+        // 探针对齐同一条链（Core 提交的 DXBC/WGSL 仍是 min(w, 0.5)，不绑定）。
+        let w = (band / (2.0 * r.spread * scale)).min(0.25);
         // shader: aa = max(clamp(0.25*fwidth,1e-5,0.5), min(w,0.5))；每显示像素的
         // fwidth = 1/(2*spread*scale)
         let aa = (0.25 / (2.0 * r.spread * scale))

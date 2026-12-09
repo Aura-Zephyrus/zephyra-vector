@@ -35,90 +35,59 @@ use super::{
 /// 默认行高倍数。字体自带值缺失时用它。
 pub const DEFAULT_LINE_HEIGHT: f32 = 1.2;
 
-/// 小字默认"墨量补偿"（SDF 值域，不是屏幕像素）。
+/// 小字默认"墨量补偿"：**原值下发**的 SDF 值域偏移，只补 CJK —— 2026-12-09
+/// 恢复 Dec-5 行为（`45c8b07` 曾把它改成 `stem_darken_units(px)` 归一化并放开到
+/// 全部字族，是同一轮观感回归的一部分）。
 ///
-/// 无 hinting 的轮廓栅格化下，CJK 笔画常只有 1~2 个屏幕像素宽；
-/// SDF 的平滑过渡会把这么细的笔画整段冲淡成灰， Core 侧看不到实心笔芯 ——
-/// 这正是"发虚、灰晕"的观感来源。DirectWrite/ClearType 会做等价的
-/// stem darkening：把覆盖率略往实心方向偏，让细笔画在屏幕上仍有硬核心。
+/// 无 hinting 的轮廓栅格化下，CJK 笔画常只有 1~2 个屏幕像素宽；SDF 的平滑过渡
+/// 会把这么细的笔画整段冲淡成灰，Core 侧看不到实心笔芯 —— 这正是"发虚、灰晕"
+/// 的观感来源。DirectWrite/ClearType 会做等价的 stem darkening：把覆盖率略往
+/// 实心方向偏，让细笔画在屏幕上仍有硬核心。
 ///
-/// 只在调用方**没有**显式给 embolden（且字形本身也不是合成粗体）时补这一档；
-/// 大字号本身笔芯足够厚，不需要也不该加粗。
+/// # 三条边界，改任何一条都要连带动另外两条
 ///
-/// ⚠ 这一档**只用于 17~24px**。13~16px 的 AA 半宽 `w≈0.43..0.46`（见
-/// `quad::AA_BAND` 与 `sdf_tier`）， shader 里 `smoothstep(0.5-w-emb, 0.5+w-emb)`
-/// 的下界一旦加上 0.25 就变成负数 —— 字形外 `sd≈0` 的像素也拿到两位数百分比
-/// 的覆盖率，整行小字糊成一团（真机 gallery 截图确认）。那个字号段的补墨
-/// 由 `AbGlyphSource` 的轮廓外扩（`synthetic_bold.rs`）在几何层完成。
-/// 文字 AA 过渡带的目标宽度（**显示像素**）。
+/// 1. **只补 CJK**：拉丁小字不补（Dec-5 即如此 —— 拉丁靠 x-height 内的实芯，
+///    而 CJK 的 1px 横笔在 13px 只有 ~17% 实心覆盖，真机实测）。
+/// 2. **只到 24px**（[`STEM_DARKEN_MAX_PX`]）：更大的字号笔画天然够粗。
+/// 3. **原值下发，不按 raster_scale 归一**：这正是 Dec-5 的行为。安全性由
+///    `w ≤ 0.25` 的上限共同保证 —— 13px 时 `aa` 被钉在 0.25，
+///    `0.5 - 0.25 - 0.25 = 0` 恰好不转负；上限一旦回到 0.5（`a5f524a` 干过），
+///    下界转负、整行糊成灰块（`stack_tests` 有钉）。
 ///
-/// shader 里 `coverage = smoothstep(0.5-w-emb, 0.5+w-emb, s)`，`w` 是 SDF 值域上的
-/// 半宽，乘回 `2·spread·scale` 就是显示像素。真机对照 Chrome/DirectWrite 渲染同一段
-/// 48px 拉丁：竖笔是「4px 实心 + 两侧各约 2px 斜坡」；而沿用四边形的
-/// `AA_BAND`(0.75) 只能给到 0.75px 斜坡（大字号上图集档位不随字号增长，`scale`
-/// 变大、`w` 被压小）。取 1.0：软沿约 1 显示像素。**不能给到 2.0** —— 实测
-/// （真机 hero 48px）两条相邻竖笔的间距只有 3 显示像素，2px 的过渡带（每侧 1px）
-/// 会把这段缝隙整段填成 51%~58% 灰（剖面 `230 149 131 237`），笔画之间出现一条
-/// 灰线，放大看就是"奇怪阴影"。1.0 时缝隙中间留出约 2px 纯背景。
-/// 阈值中点仍是 SDF 的 0.5，
-/// 字形轮廓不变，只是把硬边换成灰阶斜坡。
-pub const TEXT_AA_BAND_PX: f32 = 1.0;
+/// 合成粗体字形（`glyph_embolden != 0`）或调用方显式给了 `style.embolden`
+/// 时都不走这一档，见 [`effective_embolden`]。
+pub const SMALL_TEXT_EMBOLDEN: f32 = 0.25;
 
-/// 文字 AA 过渡带的目标宽度（**显示像素**），按**显示字号**收缩。
+/// 文字 AA 过渡带的目标宽度（**显示像素**）—— 2026-12-09 恢复为 Dec-5 的
+/// **固定值**（`quad::AA_BAND` = 0.75，全字号一致）。
 ///
-/// # 为什么必须随字号收缩（2026-12-05 真机实测）
+/// # 为什么恢复固定值：`45c8b07` 的按字号缩放是一次观感回归
 ///
-/// 固定 1.0 显示像素的半宽，对大字号是"4px 实心 + 两侧各 1px 斜坡"（Chrome 口径），
-/// 但对小字是**灾祸**：14px CJK 的横笔只有约 1 个屏幕像素高，两侧各 0.875px 的斜坡
-/// 直接把整条笔芯吃掉 —— 实测同一条横笔只有 25~30% 亮度，而同字号的竖笔因为合成
-/// 粗体被外扩到 5~6px，仍有完整笔芯、98% 亮度。观感就是"横笔发灰、竖笔惨白"，
-/// 三张真机截图（设置 / ephyra / 走）全是这一个病征。
+/// 那次把这一档从固定的 0.75 改成「≤16px 0.15 → ≥48px 1.0」的缩放，本意是对齐
+/// Chrome 的过渡带，实际效果是 gallery 全 UI 的字观集体变细（12-05 与 12-08
+/// 真机截图对照，hero / index-head / 顶栏 brand 三处都是）：
 ///
-/// 取字号的 2% 并夹在 `[0.25, 1.0]`：
+/// - 小字端 0.75 → 0.15：16px brand 的过渡带从 1.0 显示像素压到 0.3，边缘更锐
+///   = 笔画更"瘦"；
+/// - 大字端 0.75 → 1.0：48px hero 的过渡带从 1.5 拉到 2.0 显示像素，灰环变宽
+///   同样显细。
 ///
-/// - 14px → 0.28px（斜坡收窄到笔芯内沿之外，横笔恢复实心）
-/// - 24px → 0.48px
-/// - 48px → 0.96px（hero 与 Chrome 标定值一致，观感不变）
+/// 三档字号同时偏离 Dec-5，与用户拿 12-05 截图来对照的回归完全对应。缩放曲线
+/// 留在 git 历史（`45c8b07` + `docs/text-smoothing/`），将来要 Chrome 对齐时
+/// 再从记录里取，不要凭记忆重写。
 ///
-/// 阈值中点仍是 SDF 的 0.5，字形轮廓不变，只是斜坡宽度换了。
-pub fn text_aa_band_px(display_px: f32) -> f32 {
-    // 16px 及以下收到 0.15px（细笔画保护），48px 及以上保持标定的 1.0px，
-    // 中间线性过渡。曲线而不是"字号 × 2%"：后者在 48px 只有 0.58px，会把 hero
-    // 的 Chrome 标定值一起改掉。
-    const SMALL_PX: f32 = 16.0;
-    const BIG_PX: f32 = 48.0;
-    const SMALL_BAND: f32 = 0.15;
-    if display_px <= SMALL_PX {
-        SMALL_BAND
-    } else if display_px >= BIG_PX {
-        TEXT_AA_BAND_PX
-    } else {
-        SMALL_BAND + (display_px - SMALL_PX) / (BIG_PX - SMALL_PX) * (TEXT_AA_BAND_PX - SMALL_BAND)
-    }
+/// # 与 0.25 上限的关系（不可只改一半）
+///
+/// 半宽 `w` 在图集档位不变时不随字号自适应，小字号下 `w` 会涨到 0.43..0.46。
+/// **必须同时把 `w` 钉在 0.25**（见 `glyph_quads` 里的 `.min(0.25)`，即 Dec-5
+/// 着色器上限 `aa = max(aa, min(w, 0.25))` 折到 CPU 侧）：2026-12 那次「整行小字
+/// 糊成灰块」的真实回归，就是固定 0.75 的带撞上被 `a5f524a` 抬到 0.5 的上限、
+/// `0.5 - aa - emb` 转负导致的。Core 里提交的 DXBC / WGSL 仍是 `min(w, 0.5)`，
+/// CPU 预钳到 0.25 后该式永不绑定、逐值等价，因此**不需要重编着色器**。
+pub fn text_aa_band_px(_display_px: f32) -> f32 {
+    // 与四边形 SDF 共用同一个带宽常量：Dec-5 的行为就是 `AA_BAND` 原样下发。
+    crate::render::quad::AA_BAND
 }
-
-/// 小字默认"墨量补偿"（SDF 值域，不是屏幕像素）：≤
-/// [`SDF_EMBOLDEN_MIN_PX`] 的字号在 SDF 阈值上补这一档。
-///
-/// 之所以只到 16px：那个字号段 `w` 已经 ≥0.375，再叠 0.25 的阈值偏移会把
-/// shader 的 smoothstep 下界推到 0 以下，小字整行糊成灰块；补墨主力因此移到
-/// 几何层的轮廓外扩（`ab_glyph_source::set_synthetic_bold`）。
-///
-/// ⚠ **单位是「显示像素」，不是 MSDF 归一化单位。** 每侧期望向外扩张的量。
-///
-/// 名字里没有 `_PX` 后缀是这个仓库踩过最大的坑：2026-12-05 之前它被当成
-/// 归一化 SDF 单位直接塞进 `GlyphMask::embolden`，而 1 个归一化单位 =
-/// `2 * SDF_SPREAD` = **16 个图集像素**，于是 24px 字号下每侧糊出近 1 个
-/// 显示像素，整行 CJK 焊成实心块。任何使用都必须先过内部的
-/// `stem_darken_units`（SDF 值域 ↔ 显示像素换算），不允许直接把本常量传给
-/// `GlyphMask`。
-pub const SMALL_TEXT_EMBOLDEN: f32 = 0.16;
-
-/// SDF 阈值补偿的可用下限（DIP）。等于或低于这个字号时 `w` 已经 ≥0.375，
-/// 再叠加阈值偏移会把 smoothstep 下界推到 0 以下，小字整行糊成灰块；
-/// 补墨交给几何层的轮廓外扩。注意这里说的 AA 带是按**显示像素**给的
-/// （`text_aa_band_px`），不再是固定的 0.375。
-pub const SDF_EMBOLDEN_MIN_PX: f32 = 16.0;
 
 /// 需要补墨的显示字号上限（DIP）。超过这个字号，笔画天然够粗。
 pub const STEM_DARKEN_MAX_PX: f32 = 24.0;
@@ -264,13 +233,16 @@ fn bold_atlas_px(tier: u32, bold: bool) -> u32 {
         tier
     }
 }
-
-/// 计算这一帧、这个字形的有效 embolden。
+/// 决定一帧里某个字形最终用的有效 embolden（SDF 值域）。
+///
+/// 2026-12-09 恢复 Dec-5 行为：小字补墨**只补 CJK、原值下发**。`45c8b07` 的
+/// 「全部字族 + `stem_darken_units` 归一化」是同一轮观感回归的一部分，一并回退；
+/// 三条边界（只 CJK / ≤24px / 原值）的理由见 [`SMALL_TEXT_EMBOLDEN`] 的文档。
 fn effective_embolden(
     style: &TextStyle,
     glyph_embolden: f32,
     display_px: f32,
-    _is_cjk: bool,
+    is_cjk: bool,
 ) -> f32 {
     if let Some(v) = style.embolden {
         return v;
@@ -278,50 +250,14 @@ fn effective_embolden(
     if glyph_embolden != 0.0 || display_px > STEM_DARKEN_MAX_PX {
         return glyph_embolden;
     }
-    // 小字补墨（stem darkening）：把 SDF 阈值往实心方向偏 `SMALL_TEXT_EMBOLDEN`，
-    // 等效于每侧把轮廓推出去约 0.16 显示像素（14px 实测）。没有它，14px Latin /
-    // 13px CJK 的 1px 笔画会被 AA 斜坡劈成两半 —— 真机实测 card-desc（14px Regular）
-    // 只有 147 个实心像素却背着 1912 个灰像素，"整行发虚"。
-    //
-    // 安全性（曾经踩过）：`smoothstep(0.5-aa-emb, 0.5+aa-emb, sd)` 的下界是
-    // `0.5-aa-emb`，一旦为负，字形**外侧**的像素也会拿到两位数百分比的覆盖率，
-    // 整行糊成灰块。`aa` 由图集档决定：`display_px <= 24` 必然落在 128 档 ⇒
-    // `aa = 0.02·tier / (2·spread) = 0.16`，于是 `0.5 - 0.16 - 0.25 = 0.09 > 0`。
-    // **这个门禁必须与 `STEM_DARKEN_MAX_PX` 一起看**：再往上（256 档 `aa=0.32`）
-    // 下界转负，所以 24px 以上一律不补。
-    if display_px <= STEM_DARKEN_MAX_PX {
-        stem_darken_units(display_px)
+    // 小字补墨：只补 CJK，原值下发。安全由 `w ≤ 0.25` 上限保证 —— 13px 时
+    // `aa` 被钉在 0.25，`0.5 - 0.25 - 0.25 = 0` 恰好不转负（上限回到 0.5 就会
+    // 整行糊成灰块，2026-12 真机回归，`stack_tests` 有钉）。
+    if is_cjk {
+        SMALL_TEXT_EMBOLDEN
     } else {
         0.0
     }
-}
-
-/// 把「每侧向外推多少**显示像素**」换算成 MSDF 归一化单位。
-///
-/// # 为什么原来的常数是错的（2026-12-05 实测）
-///
-/// `GlyphMask` 的 `embolden` 不是像素，是**归一化 SDF 单位**：sdf.rs 的编码是
-/// `v = 0.5 + distance / (2 * SDF_SPREAD)`，所以 1 个归一化单位 = `2 * SDF_SPREAD`
-/// = **16 个图集像素**。而图集是按 `SDF_BASE_PX / display_px` 放大的（24px → 128 档，
-/// 约 5.3x），1 个归一化单位在不同字号下对应的显示像素数完全不同。
-///
-/// 旧代码直接把 `SMALL_TEXT_EMBOLDEN = 0.35` 当常数发下去：
-///
-/// ```text
-/// 24px：0.35 单位 = 5.6 图集 px = 0.95 显示 px / 侧
-///   ⇒ smoothstep 区间 [0.0292, 0.2708]，上界离真实边缘 0.5 有 0.23 单位
-///   ⇒ 真实边缘外 3.7 个图集 px 就已拿到 100% 覆盖率
-///   ⇒ 每侧糊出近 1 个显示像素，24px CJK 的 2px 笔画涨到 4px 并相互焊死
-///   ⇒ 整行实心块（用户在 607x367 下截图的现象）
-/// ```
-///
-/// 注释里写的「每侧约 0.16 显示像素」从来没人换算过——现在按量纲算清楚，
-/// 并且让区间始终**跨在有效边缘两侧**（`0.5 - aa - emb` 明显大于 0）。
-fn stem_darken_units(display_px: f32) -> f32 {
-    let px = display_px.max(1.0);
-    // 图集光栅缩放：这一档下一次显示像素等于多少个图集像素。
-    let raster_scale = sdf_tier(px) as f32 / px;
-    (SMALL_TEXT_EMBOLDEN * raster_scale) / (2.0 * SDF_SPREAD)
 }
 
 /// 对小字号的 A8 覆盖率做 stem darkening：`a -> 1 - (1-a)^3`。
@@ -1839,8 +1775,11 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                     // 解耦：图集档位在 ≤128px 字号上恒为 128，于是 `scale` 随字号增长，
                     // 同一个 0.75 的目标在 48px 上只剩 0.75px 过渡带（实测 hero 的竖笔
                     // 是 5px 实心 + 1px 斜坡，而 Chrome/DirectWrite 是 4px 实心 + 2px
-                    // 斜坡）。按显示像素给目标，任何字号都拿到约 2px 的软沿。
-                    let w = text_aa_band_px(display_px) / (2.0 * entry.spread * scale);
+                    // 2026-12-09: `.min(0.25)` = Dec-5 shader cap `aa = max(aa, min(w, 0.25))` folded CPU-side.
+                    // Core 里提交的 DXBC/WGSL 仍是 `min(w, 0.5)`(a5f524a 抬高的)，w <= 0.25 时
+                    // 逐值等价、着色器无需重编。不带上限有实测后果：固定 0.75 的带撞 0.5 上限会让
+                    // `0.5 - aa - emb` 转负，整行小字糊成灰块（stack_tests 有钉）。
+                    let w = (text_aa_band_px(display_px) / (2.0 * entry.spread * scale)).min(0.25);
 
                     // G09：描边 quad 必须在正文**之前**发射（同一图集、同一个
                     // MSDF 采样模式 2，仅 uv 指向环、颜色取描边色、dst 略外扩）。

@@ -156,7 +156,11 @@ fn text_sharpness_tuning_is_pinned() {
         "WGSL 的 TEXT_CONTRAST / linDst 衰减与 HLSL 不一致"
     );
 
-    // D1 小字 AA：13px 时排版端给的 w≈0.46，若整档当 smoothstep 半宽下限
+    // D1 小字 AA：13px 时排版端 raw w≈0.46，若整档当 smoothstep 半宽下限
+    // 就会把细笔画粘连成糊块（灰字发糊、字腔消失）。2026-12-09 起这个 0.25
+    // 上限由**排版端预钳**完成（`glyph_quads` 的 `.min(0.25)`），着色器里的
+    // `min(w, 0.5)` 在 w≤0.25 时永不绑定、逐值等价 —— 因此这里仍断言着色器
+    // 原文不动（DXBC/WGSL 无需随 AA 制度重编）。
     // 会把字腔填实、笔画打碎（灰块症状）。两方言都把这条下限封顶到 0.25。
     assert!(
         hlsl.contains("aa = max(aa, min(w, 0.5));"),
