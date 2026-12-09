@@ -689,33 +689,25 @@ impl GlyphSource for AbGlyphSource {
             .as_scaled(scale)
             .h_advance(GlyphId(glyph_id.min(u16::MAX as u32) as u16))
     }
-
     fn set_synthetic_bold(&mut self, display_px: f32, weight: u16) {
-        // 15px CJK 的 Edge 等价值来自 wght≈700 的粗实例；静态 MiSans 用轮廓外扩
-        // 近似它。17~24px 用较小的一档补回 embolden 下调后失去的墨量；
-        // 更大字号天然够粗，且拉丁字形完全不走这条路。
-        // 真机截图标定（15px CJK，128 基准档）：d=0 → runMean 2.235；
-        // d=1.8 → 3.080 / 1px 30.0% / mass 0.3114；d=2 → 3.152 / 28.8% / 0.3158；
-        // d=5 → 4.576 且字怀被挤没。真机 Edge(NotoSansSC-VF wght700) 是
-        // 3.094 / 27.9% / 0.2936，所以取 1.8：runMean 差 0.5%，不堆墨。
-        let d = if weight <= 400 && display_px > 24.0 {
-            // Regular 且字号足够大：不外扩，笔画保持字体设计的宽度（含拉丁）。
-            0.0
+        // 2026-12-09 恢复 Dec-5 的小字档位量：<=16px 1.8、17~24px 1.0（图集位图像素，
+        // 不分字族字重）；>24px 只按字重门控（45c8b07 的改进，保留）。
+        //
+        // 为什么不用 0.02·tier 一档到底：sdf_tier 对 <=128px 一律返回 128，于是 13px
+        // 与 48px 同档同量 2.56 —— 比 Dec-5 的 1.8 多 42%，在小字 lo=0 的刀尖上直接把
+        // 笔画推成糊块（2026-12-09 真机：按钮/复选框、DemoPane 三处截图）。
+        // Dec-5 的校准依据（128 档 d=1.8 对标 Edge 静态 MiSans wght700 墨量：
+        // d=0 runMean 2.235 / d=1.8 3.080 / d=2 3.152）保留在 git 历史。
+        let d = if display_px > super::stack::STEM_DARKEN_MAX_PX {
+            if weight <= 400 {
+                0.0
+            } else {
+                0.02 * super::sdf::sdf_tier(display_px) as f32
+            }
+        } else if display_px <= 16.0 {
+            1.8
         } else {
-            // 合成粗体按 **em 的固定比例**外扩，而不是按显示字号分档：
-            // SDF 图集档位（128/256/512）与字号不成比例，同一份"基准像素"常量
-            // 在不同字号上对应的显示像素差一倍。固定 `0.02 × 档位` = 每侧 0.02em，
-            // 于是任何字号、任何字族（拉丁 / CJK）的增粗量一致。
-            //
-            // 真机标定：Chrome 渲染同一段 hero（48px / weight 600 拉丁）笔芯 6px，
-            // Segoe UI Regular 4px —— 每侧 +1px ≈ 0.02em；13px CJK（weight 500）
-            // 原先标定的 1.8 基准像素正是 128 档的 1.4%，与 0.02em 同量级。
-            //
-            // ⚠ `weight <= 400` 也走这一档：小字号 regular 的 1px 笔画撑不过 AA
-            // 斜坡 —— 真机实测 13px CJK Regular 只有 17% 实心像素，整行发虚。
-            // DirectWrite / Skia 在小字号上同样做与字重无关的 stem darkening。
-            // 24px 以上笔画天然够粗，Regular 不外扩（见上面的分支）。
-            0.02 * super::sdf::sdf_tier(display_px) as f32
+            1.0
         };
         self.set_synthetic_bold_px(d);
     }

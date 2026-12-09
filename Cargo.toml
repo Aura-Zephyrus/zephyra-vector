@@ -27,3 +27,32 @@ bytemuck = { version = "1", features = ["derive"] }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+# ---------------------------------------------------------------------------
+# 真机排障探针（tests/probes/）。子目录 cargo 不自动发现，显式登记。
+# 这些是**复刻生产链路**的测量工具：改 AA / embolden / 字重 / 字体后先用它们
+# 确认 CPU 链有没有变，再上 MCP 看像素。跑法：
+#   cargo test --offline --test thin_stem_probe   -- --nocapture
+#   cargo test --offline --test hero_bold_probe   -- --nocapture
+#   cargo test --offline --test glyph_ink_probe   -- --nocapture
+#   cargo test --offline --test app_atlas_probe   -- --nocapture
+# 每个探针的头部注释写明它量什么、复刻了哪几处判据。新增探针放这里并在下面登记。
+[[test]]
+name = "thin_stem_probe"
+path = "tests/probes/thin_stem_probe.rs"
+
+[[test]]
+name = "hero_bold_probe"
+path = "tests/probes/hero_bold_probe.rs"
+
+[[test]]
+name = "glyph_ink_probe"
+path = "tests/probes/glyph_ink_probe.rs"
+
+[[test]]
+name = "app_atlas_probe"
+path = "tests/probes/app_atlas_probe.rs"
+
+[[test]]
+name = "shader_replica_probe"
+path = "tests/probes/shader_replica_probe.rs"

@@ -78,18 +78,33 @@ fn small_text_stem_darkening_applies_to_cjk_only() {
 }
 
 #[test]
-fn bold_atlas_key_separates_bold_from_regular_for_all_scripts() {
+fn bold_atlas_key_separates_bold_from_regular_and_amounts() {
+    // 2026-12-09：键要同时分开「加粗 / 常规」和**三档外扩量** —— sdf_tier 对
+    // <=128px 一律 128，13px(1.8) / 20px(1.0) / 30px(0.02*tier) 同档共存，
+    // 不编码量位就会先栅格化的那份位图被别的字号命中。
     let tier = 128;
-    let bold = bold_atlas_px(tier, true);
-    let regular = bold_atlas_px(tier, false);
-    assert_ne!(bold, regular, "加粗与 Regular 必须用不同图集键");
-    assert_ne!(bold & BOLD_AMOUNT_MASK, 0, "加粗位图要带合成档位");
-    assert_eq!(regular, tier, "Regular 不带合成 flags");
-    assert_eq!(
-        bold & !ATLAS_FLAG_MASK,
-        tier,
-        "掩掉标志位后必须回到栅格基准档"
-    );
+    // >24px、weight 400：不补墨，键就是纯档位。
+    let regular_large = bold_atlas_px(tier, 48.0, 400);
+    assert_eq!(regular_large, tier, ">24px Regular 不应带任何 flags");
+    // 同样 >24px、weight 400 但 <=24px 时补墨（小字 stem darkening 不分字重）。
+    let bold_small = bold_atlas_px(tier, 14.0, 400);
+    assert_ne!(bold_small, regular_large, "小字补墨应与大字常规分开缓存");
+    assert_ne!(bold_small & BOLD_AMOUNT_MASK, 0, "补墨位图要带量位");
+    // 三档量两两不同。
+    let d_16 = bold_atlas_px(tier, 14.0, 400);
+    let d_20 = bold_atlas_px(tier, 20.0, 400);
+    let d_large600 = bold_atlas_px(tier, 48.0, 600);
+    assert_ne!(d_16, d_20, "<=16px(1.8) 与 17~24px(1.0) 必须不同键");
+    assert_ne!(d_16, d_large600, "小字量与 0.02*tier 量必须不同键");
+    assert_ne!(d_20, d_large600, "17~24px 量与 0.02*tier 量必须不同键");
+    // flag 位掩掉后都回到纯档位。
+    for key in [bold_small, d_16, d_20, d_large600] {
+        assert_eq!(
+            key & !ATLAS_FLAG_MASK,
+            tier,
+            "掩掉 flag 位后应回到栅格基准档"
+        );
+    }
 }
 
 #[test]
@@ -593,7 +608,7 @@ fn host_can_install_custom_eviction_policy() {
     // 在字形更多时丢奇数 —— 所以"奇数全留"才是策略的指纹）。
     let all: Vec<u32> = ('A'..='L').map(|c| c as u32).collect();
     // 16px 走小字号 stem darkening => 键是 tier|BOLD_FLAG，与裸 SDF_BASE_PX 不是同一份位图。
-    let key = bold_atlas_px(crate::text::SDF_BASE_PX, true);
+    let key = bold_atlas_px(crate::text::SDF_BASE_PX, 16.0, 600);
     let present: Vec<u32> = all
         .iter()
         .copied()

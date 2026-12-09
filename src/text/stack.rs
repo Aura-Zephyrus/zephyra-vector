@@ -219,19 +219,27 @@ pub fn transform_text(text: &str, transform: TextTransform) -> Cow<'_, str> {
         }
     }
 }
-
-/// 这个字形在当前显示字号下是否需要独立的一份加粗位图。
-fn bold_atlas_px(tier: u32, bold: bool) -> u32 {
-    if bold {
-        // 合成粗体走轮廓外扩，位图与 Regular 分开缓存。
-        // 只按是否加粗分档：外扩量是 `0.02 × 档位`，档位已在 `tier` 里。
-        // `bold` 由调用方按 `weight > 400 || 小字号 stem darkening` 判定
-        // （见 `AbGlyphSource::set_synthetic_bold`），两边必须同一条判据，
-        // 否则键与位图不一致。
-        tier | BOLD_FLAG | (1u32 << 27)
-    } else {
-        tier
+/// 判断当前显示字号下是否要给这个字形一份加粗位图，并给键编上**外扩量档位**。
+///
+/// 2026-12-09：`sdf_tier` 对 <=128px 一律返回 128，同一档里 13px / 20px / 30px 共存，
+/// 而三档外扩量不同（1.8 / 1.0 / 0.02*tier）—— 键必须带档位位，否则先栅格化的那份
+/// 位图被别的字号命中，笔画权重随渲染顺序翻转。这与 Dec-5 的 `BOLD_AMOUNT_MASK`
+/// 是同一个教训（编码见 git 历史）。
+fn bold_atlas_px(tier: u32, display_px: f32, weight: u16) -> u32 {
+    // 与 `AbGlyphSource::set_synthetic_bold` 同一条判据：>24px 只按字重，
+    // <=24px 一律补（小字 stem darkening）。
+    let want_bold = weight > 400 || display_px <= STEM_DARKEN_MAX_PX;
+    if !want_bold {
+        return tier;
     }
+    let amount = if display_px > STEM_DARKEN_MAX_PX {
+        3u32 << 27 // d = 0.02 * tier（随档位变，键里已有 tier）
+    } else if display_px <= 16.0 {
+        1u32 << 27 // d = 1.8
+    } else {
+        2u32 << 27 // d = 1.0
+    };
+    tier | BOLD_FLAG | amount
 }
 /// 决定一帧里某个字形最终用的有效 embolden（SDF 值域）。
 ///
@@ -249,6 +257,13 @@ fn effective_embolden(
     }
     if glyph_embolden != 0.0 || display_px > STEM_DARKEN_MAX_PX {
         return glyph_embolden;
+    }
+    // 面已经至少和请求一样粗（glyph_embolden == 0 且 style.weight > 400，
+    // 典型是 msyhbd(700) 接住 600 请求）时不叠小字补墨：2026-12-09 真机，
+    // 从这里开始 24px/600 上真粗体 + 几何外扩再叠 0.25 阈值偏移，笔画焊成实心块。
+    // 补墨只救"面比请求细"的字。
+    if style.weight > 400 {
+        return 0.0;
     }
     // 小字补墨：只补 CJK，原值下发。安全由 `w ≤ 0.25` 上限保证 —— 13px 时
     // `aa` 被钉在 0.25，`0.5 - 0.25 - 0.25 = 0` 恰好不转负（上限回到 0.5 就会
@@ -1659,8 +1674,7 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                 // 都走轮廓外扩。这里曾只写 `style.weight > 400`，于是第一趟按
                 // `tier` 插、第二趟按 `tier | BOLD_FLAG` 查，`atlas.get` 全部
                 // `None` —— 侧栏与卡片整片文字消失（真机截图可复现）。
-                let want_bold = style.weight > 400 || display_px <= STEM_DARKEN_MAX_PX;
-                let key_px = bold_atlas_px(px, want_bold) | italic_key;
+                let key_px = bold_atlas_px(px, display_px, style.weight) | italic_key;
                 let skia_px = skia_atlas_px(
                     display_px,
                     g.offset.x,
@@ -1729,8 +1743,7 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                         // 与 `AbGlyphSource::set_synthetic_bold` 同一条判据：
                         // `weight > 400` 或小字号（≤24px）的 stem darkening 都走
                         // 轮廓外扩，位图必须用同一档键，否则键与位图不一致。
-                        let want_bold = style.weight > 400 || display_px <= STEM_DARKEN_MAX_PX;
-                        bold_atlas_px(px, want_bold) | italic_key
+                        bold_atlas_px(px, display_px, style.weight) | italic_key
                     };
                     let Some(entry) = self.atlas.get(g.font_id, gid, key_px) else {
                         // 淘汰掉了：多半是图集装不下这一帧的整个字符集。跳过而不是
@@ -2063,9 +2076,8 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                         let mut gaps = Vec::new();
                         // 与第一趟 `ensure_glyph` 同一条判据（含小字号 stem
                         // darkening），否则这里查不到字形、gaps 永不生效。
-                        let want_bold = style.weight > 400 || display_px <= STEM_DARKEN_MAX_PX;
                         for g in &line.glyphs {
-                            let key_px = bold_atlas_px(px, want_bold);
+                            let key_px = bold_atlas_px(px, display_px, style.weight);
                             let Some(entry) = self.atlas.get(g.font_id, g.glyph_id, key_px) else {
                                 continue;
                             };
@@ -2264,10 +2276,9 @@ mod per_glyph_italic_tests {
 
         let tier = sdf_tier(shaped.px_size);
         // 与生产同一条判据：小字号（≤24px）的 stem darkening 也走粗体键。
-        let want_bold_at_this_size = style.weight > 400 || shaped.px_size <= STEM_DARKEN_MAX_PX;
-        let base = |bold: bool| bold_atlas_px(tier, bold || want_bold_at_this_size);
+        let base = bold_atlas_px(tier, shaped.px_size, style.weight);
         // 真斜体：只栅格化无 ITALIC_FLAG 的位图（不能再剪切一次）。
-        let plain = base(false);
+        let plain = base;
         assert!(
             stack
                 .atlas
@@ -2283,7 +2294,7 @@ mod per_glyph_italic_tests {
             "斜体 face 不应再生成合成剪切位图"
         );
         // 正体 CJK：栅格化的是带 ITALIC_FLAG 的剪切位图。
-        let bold_key = base(true);
+        let bold_key = base;
         assert!(
             stack
                 .atlas

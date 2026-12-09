@@ -54,6 +54,10 @@ fn effective_embolden(
     if glyph_embolden != 0.0 || display_px > STEM_DARKEN_MAX_PX {
         return glyph_embolden;
     }
+    // 2026-12-09 门禁：面已至少和请求一样粗（600 请求 + 真粗体面）时不叠补墨。
+    if style.weight > 400 {
+        return 0.0;
+    }
     if is_cjk {
         0.25
     } else {
