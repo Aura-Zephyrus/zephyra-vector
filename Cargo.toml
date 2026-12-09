@@ -56,3 +56,15 @@ path = "tests/probes/app_atlas_probe.rs"
 [[test]]
 name = "shader_replica_probe"
 path = "tests/probes/shader_replica_probe.rs"
+
+[[test]]
+name = "zou_probe"
+path = "tests/probes/zou_probe.rs"
+
+[[test]]
+name = "config_audit_probe"
+path = "tests/probes/config_audit_probe.rs"
+
+[[test]]
+name = "glyph_forensics_probe"
+path = "tests/probes/glyph_forensics_probe.rs"

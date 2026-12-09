@@ -1,0 +1,668 @@
+//! 字形取证探针（2026-12-09 字体回归专项）——「位图是对的但屏幕上是错的」
+//! 这类问题的完整取证链，一个文件跑完：
+//!
+//! 1. **app 同序**：`FontSet → shape → glyph_quads`，读回 quad 几何、mask (w, embolden)、图集条目（uv, size, base_px, spread）与 padded 位图；
+//! 2. **真值 coverage**：把图集位图按 8×8 子点采样求面积覆盖率 —— 这就是「浏览器/理想栅格化会画出的样子」，是合格线；
+//! 3. **shader 逐字节复刻**：双线性 + `median3`（与 shade.hlsli:185 逐字一致）+ 4 tap 子采样（相位 bias = -0.5，即片元在像素中心）+ `aa`（0.25·fwidth 与 min(w,0.5) 取大）+ smoothstep(0.5-aa-emb, 0.5+aa-emb)；
+//! 4. **键隔离检查 + What-if**：≤24px 下 Dec-5 契约「不分字重一律补」——用 500 字重再栅格化一次，位图应与当前完全一致（图集键不串味）；另有 `emb=0` What-if：同一张位图关掉阈值补墨重放 shader 数学，回答「CJK 0.25 补墨到底值多少墨」。永久 What-if 轴：FG_EMB 可强改 emit embolden、FG_AA 可强改 aa。
+//!
+//! 用户 12-09 20:06 的问题样本：侧栏「设置」14px/400、hero "ZephyraUI"
+//! 48px/600 的 "ep"，以及此前追报的 index-desc「走」14px/400。
+//! 2026-12-09 回归修复记录：未提交改动曾把 ≤24px 小字补墨整体退役
+//! （d=0 / emb=0 / plain 键），实测位图墨量少 23~28%、渲染实心率掉 26~81%，
+//! 用户三张图打回；已回退到 `0d099c4`（Dec-5 配置）后本探针第 4 节两侧
+//! 应当相等。
+//!
+//! 运行：
+//!   cargo test --offline --test glyph_forensics_probe -- --nocapture
+//! 环境变量：
+//!   FG_ONLY=走     只跑 label 含「走」的用例
+//!   FG_AA=0.25     强制 aa（What-if 扫参）
+//!   FG_EMB=0.25    强制 emit embolden
+//!   FG_SUB=16      真值子采样数（默认 8）
+//!   FG_STEP=2      位图 ASCII 的抽稀步长（默认 2）
+
+#![forbid(unsafe_code)]
+
+use zephyra_vector::text::sdf::{sdf_tier, SDF_PADDING};
+use zephyra_vector::text::stack::STEM_DARKEN_MAX_PX;
+use zephyra_vector::text::{from_system_font_set, GlyphSource, TextEngine, TextRender, TextStyle};
+
+// ── shader 数学（逐字对照 shaders/hlsl/shade.hlsli）─────────────────────────
+
+/// shade.hlsli:185 `max(min(s.r, s.g), min(max(s.r, s.g), s.b))`。
+///
+/// ⚠ 2026-12-09 教训：早期探针写成 `r.max(g.min(b)).min(r.min(g.max(b)))`，
+/// 中位数挑错通道，把「细笔画发灰」误判成「缺笔画」——任何复刻必须用这个版本。
+fn median3(r: f32, g: f32, b: f32) -> f32 {
+    r.min(g).max(r.max(g).min(b))
+}
+
+fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 双线性采样一个归一化 UV 点，返回 [r, g, b] / 255。
+/// `tw/th` = 贴图宽高（图集路径传 side, side；直接栅格化路径传 padded 宽高）。
+fn bilinear(pixels: &[u8], tw: usize, th: usize, u: f32, v: f32) -> [f32; 3] {
+    let x = (u * tw as f32 - 0.5).clamp(0.0, tw as f32 - 1.0);
+    let y = (v * th as f32 - 0.5).clamp(0.0, th as f32 - 1.0);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(tw - 1);
+    let y1 = (y0 + 1).min(th - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let idx = |xx: usize, yy: usize| (yy * tw + xx) * 4;
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let p00 = pixels[idx(x0, y0) + c] as f32;
+        let p10 = pixels[idx(x1, y0) + c] as f32;
+        let p01 = pixels[idx(x0, y1) + c] as f32;
+        let p11 = pixels[idx(x1, y1) + c] as f32;
+        out[c] = ((p00 * (1.0 - fx) + p10 * fx) * (1.0 - fy) + (p01 * (1.0 - fx) + p11 * fx) * fy)
+            / 255.0;
+    }
+    out
+}
+
+fn med_at(pixels: &[u8], tw: usize, th: usize, u: f32, v: f32) -> f32 {
+    let s = bilinear(pixels, tw, th, u, v);
+    median3(s[0], s[1], s[2])
+}
+
+fn ramp(v: f32) -> char {
+    let i = ((v.clamp(0.0, 1.0) * 255.0) as usize / 26).min(9);
+    [' ', '.', ':', '-', '=', '+', '*', '#', '%', '@'][i]
+}
+
+/// 一张 padded MSDF 位图的度量（与 shader 同款 median）。
+struct BitmapStats {
+    padded_w: usize,
+    padded_h: usize,
+    ink: u32,         // median > 0.5
+    solid: u32,       // median > 0.65
+    peak: f32,        // 位图中位数峰值
+    max_h_run: usize, // 最宽横向连续段（纹素）
+    max_v_run: usize, // 最宽纵向连续段（纹素）
+}
+
+fn bitmap_stats(px: &[u8], w: usize, h: usize) -> BitmapStats {
+    let mut ink = 0u32;
+    let mut solid = 0u32;
+    let mut peak = 0.0f32;
+    let mut max_h = 0usize;
+    let mut max_v = 0usize;
+    for y in 0..h {
+        let mut run = 0usize;
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            if i + 2 >= px.len() {
+                run = 0;
+                continue;
+            }
+            let m = median3(
+                px[i] as f32 / 255.0,
+                px[i + 1] as f32 / 255.0,
+                px[i + 2] as f32 / 255.0,
+            );
+            if m > peak {
+                peak = m;
+            }
+            if m > 0.5 {
+                ink += 1;
+                run += 1;
+                max_h = max_h.max(run);
+            } else {
+                run = 0;
+            }
+            if m > 0.65 {
+                solid += 1;
+            }
+        }
+    }
+    for x in 0..w {
+        let mut run = 0usize;
+        for y in 0..h {
+            let i = (y * w + x) * 4;
+            if i + 2 >= px.len() {
+                run = 0;
+                continue;
+            }
+            let m = median3(
+                px[i] as f32 / 255.0,
+                px[i + 1] as f32 / 255.0,
+                px[i + 2] as f32 / 255.0,
+            );
+            if m > 0.5 {
+                run += 1;
+                max_v = max_v.max(run);
+            } else {
+                run = 0;
+            }
+        }
+    }
+    BitmapStats {
+        padded_w: w,
+        padded_h: h,
+        ink,
+        solid,
+        peak,
+        max_h_run: max_h,
+        max_v_run: max_v,
+    }
+}
+
+/// 覆盖率图（显示像素网格）的度量。
+struct CovStats {
+    ink: u32,       // cov > 0.5
+    solid: u32,     // cov > 0.85
+    cov_sum: f32,   // 总覆盖墨量
+    rows: Vec<f32>, // 每行平均 cov（只含有墨行）
+    rows_idx: Vec<usize>,
+}
+
+fn cov_stats(cov: &[f32], w: usize, h: usize) -> CovStats {
+    let mut ink = 0u32;
+    let mut solid = 0u32;
+    let mut cov_sum = 0.0f32;
+    let mut rows = Vec::new();
+    let mut rows_idx = Vec::new();
+    for y in 0..h {
+        let mut row_sum = 0.0f32;
+        let mut row_n = 0u32;
+        for x in 0..w {
+            let c = cov[y * w + x];
+            if c > 0.02 {
+                row_sum += c;
+                row_n += 1;
+            }
+            if c > 0.5 {
+                ink += 1;
+            }
+            if c > 0.85 {
+                solid += 1;
+            }
+            cov_sum += c;
+        }
+        if row_n > 0 {
+            rows.push(row_sum / row_n as f32);
+            rows_idx.push(y);
+        }
+    }
+    CovStats {
+        ink,
+        solid,
+        cov_sum,
+        rows,
+        rows_idx,
+    }
+}
+
+fn fmt_rows(s: &CovStats) -> String {
+    s.rows
+        .iter()
+        .zip(s.rows_idx.iter())
+        .map(|(c, y)| format!("{y}:{c:.2}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn print_map(label: &str, cov: &[f32], w: usize, h: usize) {
+    eprintln!("[{label}] 每显示像素覆盖率图（{w}x{h}）");
+    for y in 0..h {
+        let mut line = String::new();
+        for x in 0..w {
+            line.push(ramp(cov[y * w + x]));
+        }
+        eprintln!("[{label}] {line}");
+    }
+}
+
+// ── 用例 ────────────────────────────────────────────────────────────────────
+
+struct Case {
+    ch: char,
+    px: f32,
+    weight: u16,
+    label: &'static str,
+}
+
+fn cases() -> Vec<Case> {
+    vec![
+        // 用户 12-09 20:06 两张问题图 + 此前追报的走字
+        Case {
+            ch: '设',
+            px: 14.0,
+            weight: 400,
+            label: "nav-footer 设置L",
+        },
+        Case {
+            ch: '置',
+            px: 14.0,
+            weight: 400,
+            label: "nav-footer 设置R",
+        },
+        Case {
+            ch: '走',
+            px: 14.0,
+            weight: 400,
+            label: "index-desc 走",
+        },
+        Case {
+            ch: 'e',
+            px: 48.0,
+            weight: 600,
+            label: "hero ep-e",
+        },
+        Case {
+            ch: 'p',
+            px: 48.0,
+            weight: 600,
+            label: "hero ep-p",
+        },
+        // 对照族：同字号不同字/不同字重
+        Case {
+            ch: '渲',
+            px: 14.0,
+            weight: 400,
+            label: "index-desc 渲",
+        },
+        Case {
+            ch: '通',
+            px: 14.0,
+            weight: 400,
+            label: "index-desc 通",
+        },
+        Case {
+            ch: '一',
+            px: 14.0,
+            weight: 400,
+            label: "index-desc 一",
+        },
+        Case {
+            ch: '快',
+            px: 14.0,
+            weight: 500,
+            label: "nav-label-active 快",
+        },
+        Case {
+            ch: 'e',
+            px: 14.0,
+            weight: 400,
+            label: "index-desc latin e",
+        },
+        Case {
+            ch: '这',
+            px: 24.0,
+            weight: 600,
+            label: "index-head 这",
+        },
+    ]
+}
+
+fn is_cjk(ch: char) -> bool {
+    (ch as u32) >= 0x2E80
+}
+
+/// Dec-5 契约（git `0d099c4`）的 `set_synthetic_bold` 三档量，探针侧镜像：
+/// >24px 只按字重门控（0.02*tier），≤24px 一律补（<=16px 1.8 / 17~24px 1.0）。
+fn dec5_synthetic_bold(display_px: f32, weight: u16) -> f32 {
+    if display_px > STEM_DARKEN_MAX_PX {
+        if weight <= 400 {
+            0.0
+        } else {
+            0.02 * sdf_tier(display_px) as f32
+        }
+    } else if display_px <= 16.0 {
+        1.8
+    } else {
+        1.0
+    }
+}
+
+/// 找图集条目：WT 在 400 字重下用 plain 键，>400 用加粗键（带档位位）。
+/// 返回 (键名, uv.x, uv.y, core.w, core.h, spread, is_bitmap)。
+fn find_entry(
+    atlas: &zephyra_vector::text::GlyphAtlas,
+    fid: u32,
+    gid: u32,
+    tier: u32,
+) -> Option<(&'static str, f32, f32, f32, f32, f32, bool)> {
+    const BOLD: u32 = 1u32 << 31;
+    let cands = [
+        (tier, "plain"),
+        (tier | BOLD | (1u32 << 27), "bold-d1.8"),
+        (tier | BOLD | (2u32 << 27), "bold-d1.0"),
+        (tier | BOLD | (3u32 << 27), "bold-wgap"),
+    ];
+    for (key, name) in cands {
+        if let Some(e) = atlas.get(fid, gid, key) {
+            return Some((
+                name,
+                e.uv.x,
+                e.uv.y,
+                e.size.width,
+                e.size.height,
+                e.spread,
+                e.is_bitmap,
+            ));
+        }
+    }
+    None
+}
+
+/// 对一张 padded 位图做真值/复刻两条计算。
+///
+/// - `tw/th`：贴图宽高（图集路径传 side, side；直接栅格化路径传 padded 宽高）；
+/// - `ox/oy/pw/ph`：padded 盒在归一化坐标里的位置与尺寸
+///   （图集路径传 UV；直接栅格化路径传 0,0,1,1）；
+/// - `dst_w/dst_h`：显示像素网格（= quad dst 的整数尺寸）；
+/// - truth：sub×sub 子点采样，median>0.5 记为覆盖 —— 理想面积覆盖率；
+/// - replica：shader 逐字节复刻（4 tap、bias=-0.5、aa、emb）。
+///
+/// 返回 (真值图, 复刻图, 平均 aa)。
+#[allow(clippy::too_many_arguments)]
+fn evaluate(
+    pixels: &[u8],
+    tw: usize,
+    th: usize,
+    ox: f32,
+    oy: f32,
+    pw: f32,
+    ph: f32,
+    dst_w: usize,
+    dst_h: usize,
+    w: f32,
+    emb: f32,
+    aa_override: Option<f32>,
+    sub: usize,
+) -> (Vec<f32>, Vec<f32>, f32) {
+    let duv_dx = pw / dst_w as f32; // 每显示像素的步长
+    let duv_dy = ph / dst_h as f32;
+    let mut truth = vec![0.0f32; dst_w * dst_h];
+    let mut repl = vec![0.0f32; dst_w * dst_h];
+    let mut aa_seen = 0.0f32;
+    let mut aa_n = 0u32;
+    for py in 0..dst_h {
+        for ix in 0..dst_w {
+            // 片元中心（像素中心约定）
+            let u = ox + (ix as f32 + 0.5) * duv_dx;
+            let v = oy + (py as f32 + 0.5) * duv_dy;
+            // ── 真值：面积覆盖率 ──
+            let mut hit = 0u32;
+            for sy in 0..sub {
+                for sx in 0..sub {
+                    let fu = u + duv_dx * ((sx as f32 + 0.5) / sub as f32 - 0.5);
+                    let fv = v + duv_dy * ((sy as f32 + 0.5) / sub as f32 - 0.5);
+                    if med_at(pixels, tw, th, fu, fv) > 0.5 {
+                        hit += 1;
+                    }
+                }
+            }
+            truth[py * dst_w + ix] = hit as f32 / (sub * sub) as f32;
+            // ── 复刻：msdf_coverage_4x ──
+            let m0 = med_at(pixels, tw, th, u, v);
+            let mdx = med_at(pixels, tw, th, u + duv_dx, v);
+            let mdy = med_at(pixels, tw, th, u, v + duv_dy);
+            let fw = (mdx - m0).abs() + (mdy - m0).abs();
+            let mut aa = (0.25 * fw).clamp(1e-5, 0.5);
+            aa = aa.max(w.min(0.5));
+            if let Some(a) = aa_override {
+                aa = a;
+            }
+            aa_seen += aa;
+            aa_n += 1;
+            let lo = 0.5 - aa - emb;
+            let hi = 0.5 + aa - emb;
+            let mut c = 0.0f32;
+            for k in 0..4 {
+                // bias=-0.5（片元在像素中心）：off = -0.5 + (k+0.5)*0.25
+                let off = -0.5 + (k as f32 + 0.5) * 0.25;
+                let m = med_at(pixels, tw, th, u + duv_dx * off, v);
+                c += smoothstep(lo, hi, m);
+            }
+            repl[py * dst_w + ix] = c * 0.25;
+        }
+    }
+    (truth, repl, aa_seen / aa_n.max(1) as f32)
+}
+
+#[test]
+fn forensics() {
+    let only = std::env::var("FG_ONLY").ok();
+    let aa_override = std::env::var("FG_AA")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok());
+    let emb_override = std::env::var("FG_EMB")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok());
+    let sub: usize = std::env::var("FG_SUB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+    let step: usize = std::env::var("FG_STEP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    eprintln!(
+        "[fg] aa_override={aa_override:?} emb_override={emb_override:?} sub={sub} step={step}"
+    );
+
+    let (mut stack, note) = from_system_font_set();
+    eprintln!("[fg] {note}");
+
+    for case in cases() {
+        if let Some(f) = &only {
+            if !case.label.contains(f.as_str()) {
+                continue;
+            }
+        }
+        let cjk = is_cjk(case.ch);
+        eprintln!(
+            "\n════════════════ '{ch}' {px}px/{weight}（{label}） cjk={cjk} ════════════════",
+            ch = case.ch,
+            px = case.px,
+            weight = case.weight,
+            label = case.label,
+        );
+
+        // ── 1. app 同序 ──
+        let style = TextStyle {
+            size: case.px,
+            family: Some("Geist".to_string()),
+            weight: case.weight,
+            ..TextStyle::default()
+        };
+        let shaped = stack.shape(&case.ch.to_string(), &style, None);
+        let Some((_tex, quads)) =
+            stack.glyph_quads(&shaped, zephyra_vector::core::Point::new(0.0, 0.0), &style)
+        else {
+            eprintln!("[fg] 无 quads，跳过");
+            continue;
+        };
+        let q = &quads[0];
+        let g = &shaped.lines[0].glyphs[0];
+        let tier = sdf_tier(case.px);
+        let atlas = stack.atlas();
+        let side = atlas.size() as usize;
+        let pixels = atlas.pixels().to_vec();
+        let Some((key_name, uvx, uvy, cw, chh, spread, _is_bmp)) =
+            find_entry(atlas, g.font_id, g.glyph_id, tier)
+        else {
+            eprintln!("[fg] 图集无条目，跳过");
+            continue;
+        };
+        let pad = SDF_PADDING as f32;
+        let (ox, oy) = (uvx - pad, uvy - pad);
+        let (pw, ph) = (cw + 2.0 * pad, chh + 2.0 * pad);
+        let dst_w = q.dst.width as usize;
+        let dst_h = q.dst.height as usize;
+        eprintln!(
+            "[geom] dst={:.2}x{:.2} @({:.2},{:.2}) frac=({:.3},{:.3}) mask w={:.4} emb={:.4} kind={:?}",
+            q.dst.width, q.dst.height, q.dst.x, q.dst.y,
+            q.dst.x.fract(), q.dst.y.fract(), q.mask.w(), q.mask.embolden(), q.mask,
+        );
+        eprintln!(
+            "[atlas] fid={} gid={} key={key_name} tier={tier} uv=({uvx},{uvy}) core={cw}x{chh} \
+             padded={pw}x{ph} spread={spread} side={side} scale={:.4}",
+            g.font_id,
+            g.glyph_id,
+            case.px / 128.0,
+        );
+
+        // ── 2. 位图统计 + ASCII ──
+        let px0 = ox as usize;
+        let py0 = oy as usize;
+        let pwi = pw as usize;
+        let phi = ph as usize;
+        let mut bmp = vec![0u8; pwi * phi * 4];
+        for y in 0..phi {
+            for x in 0..pwi {
+                let i = ((py0 + y) * side + (px0 + x)) * 4;
+                let j = (y * pwi + x) * 4;
+                if i + 3 < pixels.len() {
+                    bmp[j..j + 4].copy_from_slice(&pixels[i..i + 4]);
+                }
+            }
+        }
+        let st = bitmap_stats(&bmp, pwi, phi);
+        eprintln!(
+            "[bitmap] padded={}x{} ink(>0.5)={} solid(>0.65)={} peak={:.3} 最宽横段={}纹素(={:.2}显示px) 最宽纵段={}纹素(={:.2}显示px)",
+            st.padded_w, st.padded_h, st.ink, st.solid, st.peak,
+            st.max_h_run, st.max_h_run as f32 * case.px / 128.0,
+            st.max_v_run, st.max_v_run as f32 * case.px / 128.0,
+        );
+        eprintln!("[bmap] padded 位图 median 图（step={step}）");
+        for y in (0..phi).step_by(step) {
+            let mut line = String::new();
+            for x in (0..pwi).step_by(step) {
+                let i = (y * pwi + x) * 4;
+                let m = median3(
+                    bmp[i] as f32 / 255.0,
+                    bmp[i + 1] as f32 / 255.0,
+                    bmp[i + 2] as f32 / 255.0,
+                );
+                line.push(ramp(m));
+            }
+            eprintln!("[bmap] {line}");
+        }
+
+        // ── 3. 真值 + 复刻（当前配置） ──
+        let inv = 1.0 / side as f32;
+        let (uvo_x, uvo_y) = (ox * inv, oy * inv);
+        let (uvs_x, uvs_y) = (pw * inv, ph * inv);
+        let w_mask = q.mask.w();
+        let emb = emb_override.unwrap_or(q.mask.embolden());
+        let (truth, repl, aa_avg) = evaluate(
+            &pixels,
+            side,
+            side,
+            uvo_x,
+            uvo_y,
+            uvs_x,
+            uvs_y,
+            dst_w,
+            dst_h,
+            w_mask,
+            emb,
+            aa_override,
+            sub,
+        );
+        let ts = cov_stats(&truth, dst_w, dst_h);
+        let rs = cov_stats(&repl, dst_w, dst_h);
+        eprintln!(
+            "[truth] ink={} solid={} cov_sum={:.1} | rows: {}",
+            ts.ink,
+            ts.solid,
+            ts.cov_sum,
+            fmt_rows(&ts)
+        );
+        print_map("tru", &truth, dst_w, dst_h);
+        eprintln!(
+            "[repl] aa(avg)={aa_avg:.4} w={w_mask:.4} emb={emb:.4} ink={} solid={} cov_sum={:.1} | rows: {}",
+            rs.ink, rs.solid, rs.cov_sum, fmt_rows(&rs)
+        );
+        print_map("rep", &repl, dst_w, dst_h);
+
+        // ── 4. 键隔离检查 + emb=0 What-if ──
+        // 4a. ≤24px 下 Dec-5 契约「不分字重一律补」：用 500 字重再栅格化一次，
+        //     位图应与当前（400）完全一致 —— 证明图集键没串味、两字重同档。
+        //     （2026-12-09 回归修复前这里是「退役 vs Dec-5」A/B：退役配方
+        //      weight<=400 → d=0，位图墨量少 23~28%；回退后两侧应当相等。）
+        let peer_weight = if case.px > STEM_DARKEN_MAX_PX {
+            case.weight
+        } else {
+            500
+        };
+        stack.source_mut().set_synthetic_bold(case.px, peer_weight);
+        let r = stack.source_mut().rasterize_in(g.font_id, g.glyph_id, tier);
+        stack.source_mut().set_synthetic_bold(case.px, case.weight); // 还原
+        let Some(r) = r else {
+            eprintln!("[peer] 直接栅格化失败，跳过键隔离检查");
+            continue;
+        };
+        let dpw = r.width as usize + 2 * SDF_PADDING as usize;
+        let dph = r.height as usize + 2 * SDF_PADDING as usize;
+        let d5_st = bitmap_stats(&r.sdf, dpw, dph);
+        let expect_d = dec5_synthetic_bold(case.px, case.weight);
+        eprintln!(
+            "[peer] 同档字重({peer_weight})位图 core={}x{} padded={}x{} ink={} solid={} peak={:.3} | \
+             当前(weight={}) ink={} solid={} | {} | 期望 d={:.3}",
+            r.width, r.height, dpw, dph, d5_st.ink, d5_st.solid, d5_st.peak,
+            case.weight, st.ink, st.solid,
+            if d5_st.ink == st.ink { "一致 ✓（≤24px 不分字重）" } else { "不一致 ✗ 回归！" },
+            expect_d,
+        );
+        // 4b. emb=0 What-if：同一张图集位图，关掉阈值补墨（SMALL_TEXT_EMBOLDEN）
+        //     重放 shader 数学 —— 永久保留的 What-if 轴，回答「补墨值多少墨」。
+        let (_t0, r0, aa0) = evaluate(
+            &pixels,
+            side,
+            side,
+            uvo_x,
+            uvo_y,
+            uvs_x,
+            uvs_y,
+            dst_w,
+            dst_h,
+            w_mask,
+            0.0,
+            aa_override,
+            sub,
+        );
+        let r0s = cov_stats(&r0, dst_w, dst_h);
+        eprintln!(
+            "[emb0] aa(avg)={aa0:.4} emb=0 ink={} solid={} cov_sum={:.1} | rows: {} \
+             （对比当前 emb={:.4}: solid={} cov={:.1}）",
+            r0s.ink,
+            r0s.solid,
+            r0s.cov_sum,
+            fmt_rows(&r0s),
+            emb,
+            rs.solid,
+            rs.cov_sum,
+        );
+        print_map("e0", &r0, dst_w, dst_h);
+
+        // ── 5. 小结 ──
+        let ch = case.ch;
+        let label = case.label;
+        eprintln!(
+            "[sum] '{ch}' {label}: repl solid={}/{} cov={:.1}（真值 solid={}/{} cov={:.1}） | \
+             emb=0 repl solid={}/{} cov={:.1} | 同档位图 ink={} vs 当前 {}",
+            rs.solid,
+            rs.ink,
+            rs.cov_sum,
+            ts.solid,
+            ts.ink,
+            ts.cov_sum,
+            r0s.solid,
+            r0s.ink,
+            r0s.cov_sum,
+            d5_st.ink,
+            st.ink,
+        );
+    }
+}
