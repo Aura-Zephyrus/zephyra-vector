@@ -12,8 +12,10 @@
 //!
 //! # 本实现与完整 msdfgen 的差别
 //!
-//! - 用**真实 SDF**（已有 EDT）作为"没有同色边"的通道的回退值；这样平滑边缘上
-//!   三个通道一致，中位数就是真实距离。
+//! - 用**真实 SDF**（已有 EDT）作为"spread 内没有同色边"的通道的回退值；这样平滑
+//!   边缘上三个通道一致，中位数就是真实距离。注意判据是** spread 内**找不到，
+//!   不是"整条通道没有边"：后者会让对边/端边那两路在细笔画外侧饱和成 0，把
+//!   AA 斜坡从 median 里吃掉（2026-12-10 14px CJK 横画硬切成 1px 的根因）。
 //! - 曲线按弦长均匀细分而非 msdfgen 的自适应细分。基准档最高 256px，分段数
 //!   足够让误差落到半个基准像素以下。
 //! - 错误校正是 msdfgen 的简化版：`error_correct` 检测相邻纹素间"中位通道在中途
@@ -25,7 +27,7 @@
 
 use rustybuzz::ttf_parser::{Face, GlyphId, OutlineBuilder};
 
-use super::sdf::{decode, encode};
+use super::sdf::{decode, encode, SDF_SPREAD};
 
 /// 一段轮廓（已换算到墨迹相对坐标，y 向下，单位 = 基准像素）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -381,7 +383,7 @@ pub fn generate(
                         best = d;
                     }
                 }
-                let d = if best.is_finite() {
+                let d = if best.is_finite() && best < SDF_SPREAD {
                     // 符号必须与 `sdf::encode` 一致：**内侧为正、外侧为负**
                     // （`smoothstep(0.5-w, 0.5+w, s)` 在高值处给 1 = 墨迹）。
                     if is_in {
@@ -390,7 +392,17 @@ pub fn generate(
                         -best
                     }
                 } else {
-                    // 该方向没有边：用真实距离，保证平滑边缘上三通道一致。
+                    // 这一路在 spread 内**找不到同色边**（或整条通道没有边）：
+                    // 它本来就会被 `encode` 钳成 0/1（饱和），不带任何信息。
+                    // 退到真实 SDF，平滑边缘上三通道因此一致，`median` 才带得出
+                    // AA 斜坡 —— 这是 MSDF 设计里"median 在平滑边缘退化为真实
+                    // 距离"的那一条，缺了它细笔画就是硬边。
+                    //
+                    // 2026-12-10 实测（14px "开" 顶横中列）：缺这个回退时，横
+                    // 画上方 1 纹素处三通道是 (0.44, 0, 0) —— 持顶边那路是
+                    // -1 纹素，另两路的最近同色边在 11 / 55 纹素外（≥spread），
+                    // 被全局负号一撸到底成 0，median(0.44, 0, 0) = 0，AA 斜坡
+                    // 整段消失；屏幕上 14px CJK 的横画全部硬切成 1px。
                     g
                 };
                 out[idx * 4 + c] = encode(d);
@@ -496,6 +508,53 @@ mod tests {
         for px in out.chunks_exact(4) {
             assert_eq!(px[0], px[1]);
             assert_eq!(px[1], px[2]);
+        }
+    }
+
+    /// 2026-12-10 回归（用户 12-10 两张碎裂截图「设置 / 开关」的根因）：
+    /// 平滑边缘外侧，**spread 内没有同色边**的通道必须回退真实 SDF。
+    ///
+    /// 缺了这个回退时，14px "开" 顶横中列上方 1 纹素处的三通道是
+    /// (0.44, 0, 0)——持顶边那路是 -1 纹素，另两路的最近同色边在
+    /// 11 / 55 纹素外（>=spread），被全局负号一撸到底成 0，
+    /// median(0.44, 0, 0) = 0，AA 斜坡整段消失，屏幕上 14px CJK 的
+    /// 横画全部硬切成 1px（用户观感：「碎裂 / 好奇怪」）。
+    #[test]
+    fn saturated_channels_fall_back_so_smooth_edges_keep_their_ramp() {
+        let (w, h, m) = (16u32, 16u32, 8u32);
+        let coverage = vec![255u8; (w * h) as usize];
+        let segments = vec![
+            Segment::new((0.0, 0.0), (16.0, 0.0)),
+            Segment::new((16.0, 0.0), (16.0, 16.0)),
+            Segment::new((16.0, 16.0), (0.0, 16.0)),
+            Segment::new((0.0, 16.0), (0.0, 0.0)),
+        ];
+        let out = generate(&coverage, w, h, m, &segments);
+        let mw = (w + 2 * m) as usize;
+        let median3 = |p: &[u8]| {
+            let (r, g, b) = (decode(p[0]), decode(p[1]), decode(p[2]));
+            r.min(g).max(r.max(g).min(b))
+        };
+        // 顶边中点正上方 0.5 / 1.5 / 2.5 / 3.5 / 5.5 / 7.5 纹素：持顶边那路
+        // 给出到顶边的距离，另两路的最近同色边都在 spread 之外（对边 16.5、
+        // 右侧边 ≈7.5 / 8.5——≥spread 或勉强在内都没关系），必须回退真实
+        // SDF，median 才能贴合真实距离、带上 AA 斜坡。
+        for dist in [0.5f32, 1.5, 2.5, 3.5, 5.5] {
+            let sx = m as usize + 8; // ink x = 8.5，顶边中点
+            let sy = (m as f32 - dist - 0.5) as usize; // ink y = -dist
+            let p = &out[(sy * mw + sx) * 4..][..4];
+            let med = median3(p);
+            let genuine = decode(p[3]);
+            assert!(
+                (med - genuine).abs() < 0.4,
+                "顶边上方 {dist} 纹素处 median={med} 应约等于真实 SDF {genuine}\
+                 （旧行为：spread 内没有同色边的通道饱和成 0，median 被吃到 -8，\
+                 AA 斜坡消失、笔画硬切）"
+            );
+            assert!(
+                med.abs() < 7.0,
+                "平滑边缘外侧 median 不应饱和（实测 {med}）"
+            );
         }
     }
 

@@ -250,6 +250,19 @@ fn cases() -> Vec<Case> {
             weight: 400,
             label: "index-desc 走",
         },
+        // 用户 12-10 12:05 两张碎裂截图：首页 index-desc「…开关、媒体四族」
+        Case {
+            ch: '开',
+            px: 14.0,
+            weight: 400,
+            label: "index-desc 开关L",
+        },
+        Case {
+            ch: '关',
+            px: 14.0,
+            weight: 400,
+            label: "index-desc 开关R",
+        },
         Case {
             ch: 'e',
             px: 48.0,
@@ -813,6 +826,35 @@ fn forensics() {
                 line.push(ramp(m));
             }
             eprintln!("[bmap] {line}");
+        }
+
+        // ── 2b. 分通道剖面：顶横中列 + 竖画中列的 R/G/B/A 原值 ──
+        // 2026-12-10：头条 fracture。位图 median 连续但屏幕有黑孔，需要看
+        // 三通道在笔画内部是否互相打架（median-of-3 在同轴两条对边同时
+        // 落在两个通道时会掉到 0.5 阈值附近，bilinear + 4tap 一抖就翻黑）。
+        {
+            let mid_top = pwi / 2;
+            let col = |label: &str, cx: usize| {
+                let mut rl = String::new();
+                let mut gl = String::new();
+                let mut bl = String::new();
+                let mut al = String::new();
+                for y in 0..phi.min(24) {
+                    let i = (y * pwi + cx) * 4;
+                    if i + 3 < bmp.len() {
+                        rl.push_str(&format!("{:3} ", bmp[i]));
+                        gl.push_str(&format!("{:3} ", bmp[i + 1]));
+                        bl.push_str(&format!("{:3} ", bmp[i + 2]));
+                        al.push_str(&format!("{:3} ", bmp[i + 3]));
+                    }
+                }
+                eprintln!("[chan] {label} x={cx} R: {rl}");
+                eprintln!("[chan] {label} x={cx} G: {gl}");
+                eprintln!("[chan] {label} x={cx} B: {bl}");
+                eprintln!("[chan] {label} x={cx} A: {al}");
+            };
+            col("顶横中列", mid_top);
+            col("竖画中列", pwi / 2 + pwi / 5);
         }
 
         // ── 3. 真值 + 复刻（当前配置） ──
