@@ -244,7 +244,16 @@ fn assign_colors(segments: &[Segment], coverage: &[u8], w: u32, h: u32) -> Vec<u
             let mut nx = -dy / len;
             let mut ny = dx / len;
             let mid = ((s.a.0 + s.b.0) * 0.5, (s.a.1 + s.b.1) * 0.5);
-            if inside(coverage, w, h, (mid.0 + nx * 0.75, mid.1 + ny * 0.75)) {
+            // 探点必须**夹回 coverage 盒内**再判内外：外扩后的轮廓线段会贴在
+            // 盒边界甚至探出盒外（`offset_contours` 把每条边都往外推 d），
+            // 直接判会让 `inside` 的越界分支返回 false ⇒ 法线不翻转 ⇒ 该线段
+            // 被归到反方向通道 ⇒ 每个通道只能取到"对侧边缘"的距离（≥spread，
+            // 被 encode 钳成 1.0/0.0），RGB 距离场退化成**二值** —— 屏幕上就是
+            // 字形轮廓外一条硬边、没有任何 AA 斜坡（2026-12-10 hero 'e' 顶部
+            // 实测：RGB 1.00×6→0.00×8，而 A 通道是平滑梯度 0.87→0.00）。
+            let px = (mid.0 + nx * 0.75).clamp(0.0, w as f32 - 1.0);
+            let py = (mid.1 + ny * 0.75).clamp(0.0, h as f32 - 1.0);
+            if inside(coverage, w, h, (px, py)) {
                 nx = -nx;
                 ny = -ny;
             }

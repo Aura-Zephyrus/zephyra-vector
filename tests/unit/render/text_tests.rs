@@ -241,8 +241,40 @@ fn one_sdf_bitmap_serves_every_display_size() {
         "同一字号重复取用不得新增位图"
     );
     assert!(
-        (qb[0].dst.width / qa[0].dst.width - 3.0).abs() < 0.01,
-        "字形应随显示字号线性放大 3 倍"
+        s.atlas_stats().glyphs == after,
+        "同字号重复取值不应再造位图"
+    );
+    // ── 线性放大只在**同一外扩档内**成立 ──
+    // 2026-12-10 修裁剪缺陷后，位图按**外扩后**的 bounds 分配：<=24px 两档
+    // （1.8 / 1.0）的位图比 raw 大 2·d 纹理，>24px（d=0）就是 raw。跨档因此
+    // 不再严格等比 —— 12px(d=1.8) 与 36px(d=0) 的比值 > 3，这正是外扩生效的
+    // 证据（修复前两档 core 尺寸完全相同，比值恒为 3.0，但外扩被整份裁掉）。
+    let mid_a = TextStyle {
+        size: 20.0,
+        ..Default::default()
+    };
+    let mid_b = TextStyle {
+        size: 24.0,
+        ..Default::default()
+    };
+    let ma = s.shape("H", &mid_a, None);
+    let (_, qma) = s.glyph_quads(&ma, Point::new(0.0, 0.0), &mid_a).unwrap();
+    let mb = s.shape("H", &mid_b, None);
+    let (_, qmb) = s.glyph_quads(&mb, Point::new(0.0, 0.0), &mid_b).unwrap();
+    assert!(
+        (qmb[0].dst.width / qma[0].dst.width - 1.2).abs() < 0.02,
+        "同档(17~24px, d=1.0)位图应随字号线性放大 1.2 倍，实测 {}",
+        qmb[0].dst.width / qma[0].dst.width
+    );
+    assert!(
+        qb[0].dst.width / qa[0].dst.width < 3.0,
+        "跨档(12px d=1.8 vs 36px d=0)比值应 < 3（小字号位图被外扩放大，修复前恒为 3.0），实测 {}",
+        qb[0].dst.width / qa[0].dst.width
+    );
+    assert!(
+        qb[0].dst.width / qa[0].dst.width > 2.5,
+        "跨档比值不应偏离 3 太多（外扩只有 ±2·d 纹理），实测 {}",
+        qb[0].dst.width / qa[0].dst.width
     );
     // 2026-12-09 恢复 Dec-5 AA 制度后的期望（`text_aa_band_px` 固定 0.75）：
     //   raw band = 0.75（全字号一致），w = 0.75 / (2·spread·scale)
@@ -578,6 +610,88 @@ fn lcd_order_selects_distinct_shader_modes() {
 /// Regular 4px —— 每侧 +1px ≈ 0.02em；旧代码只对 CJK 外扩，拉丁粗体完全没有
 /// 合成（hero 笔芯只有 4px，比 Chrome 细一倍）。本测试用位图着墨量锁住契约：
 /// 400 与从不加粗逐字节相同，600 必须更粗（拉丁、CJK 都要）。
+/// 钉死 2026-12-10 的裁剪缺陷修复：**位图 bounds 必须随几何外扩一起放大**。
+///
+/// 旧行为：`rasterize` 用未外扩轮廓的 `px_bounds` 定 w/h，却把 `offset_contours`
+/// 之后的轮廓栅格化进同一缓冲区 —— 外扩被整份裁掉。实测症状（hero 'e'，
+/// 128 档）：d=2.56 与 d=0 两档 core 尺寸**完全相同**（56×68），且图集
+/// padding 区（轮廓外 8 纹理）的距离场退化成**平坦 0.00**，而 d=0 是正确
+/// 梯度 0.00→0.36（edge segments 与 coverage 不一致的典型后果）。
+///
+/// 修复后：core 随外扩变大，padding 恢复由外到内上升的距离梯度。
+#[test]
+fn dilated_bitmap_bounds_follow_the_dilation() {
+    use crate::text::GlyphSource as _;
+
+    let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") else {
+        eprintln!("系统没有 segoeui.ttf，跳过");
+        return;
+    };
+    let Ok(mut plain) = AbGlyphSource::from_bytes(0, &bytes) else {
+        return;
+    };
+    let Ok(mut bold) = AbGlyphSource::from_bytes(0, &bytes) else {
+        return;
+    };
+    let gid = plain.glyph_id('H');
+    let base = crate::text::SDF_BASE_PX;
+    let pad = crate::text::SDF_PADDING as usize;
+    let dilate = 2.56f32;
+
+    let a = plain.rasterize(gid, base).expect("plain 位图");
+    bold.set_synthetic_bold_px(dilate);
+    let b = bold.rasterize(gid, base).expect("外扩位图");
+
+    // 1. core 尺寸必须随外扩变大（每侧 +dilate 纹理 ⇒ 宽高各 +2·dilate，
+    //    截断误差 1 纹理）。修复前两档完全相同。
+    assert!(
+        b.width as i32 - a.width as i32 >= (2.0 * dilate) as i32 - 1,
+        "外扩后 core 应变大：{}x{} vs {}x{}",
+        b.width,
+        b.height,
+        a.width,
+        a.height
+    );
+    assert!(
+        b.height as i32 - a.height as i32 >= (2.0 * dilate) as i32 - 1,
+        "外扩后 core 应变大：{}x{} vs {}x{}",
+        b.width,
+        b.height,
+        a.width,
+        a.height
+    );
+
+    // 2. 总墨量必须增加（外扩确实在加粗，不只是放大画布）
+    let ink = |r: &AtlasRaster| r.sdf.iter().filter(|v| **v > 127).count();
+    assert!(
+        ink(&b) > ink(&a),
+        "外扩后墨量应增加：{} vs {}",
+        ink(&b),
+        ink(&a)
+    );
+
+    // 3. padding 区必须有距离梯度（由外到内上升），不能是平坦 0。
+    //    取 core 中线列，读顶 padding 的 median（取 R 通道足够判断梯度）。
+    let aw = a.width as usize;
+    let bw = b.width as usize;
+    let mx = pad + a.width as usize / 2;
+    let top: Vec<u8> = (0..pad).map(|y| b.sdf[y * bw * 4 + mx * 4]).collect();
+    assert!(
+        top[pad - 1] > top[0] + 20,
+        "顶 padding 应由外到内上升（距离递减），实测 {top:?}（中线 x={mx}, core 宽 {aw}）"
+    );
+
+    // 4. 落点不变：外扩后 origin 左上移，offset 必须补偿（ GlyphQuad::dst.y
+    //    = baseline + offset.y，origin 上移会让 dst.y 变小，字形位置上跳）。
+    let plain_off = plain.rasterize(gid, base).expect("plain 位图").offset;
+    let bold_off = b.offset;
+    let lift = (plain_off.y - bold_off.y).round();
+    assert!(
+        (lift - dilate).abs() < 1.5,
+        "offset.y 应比未外扩小 ~{dilate}（origin 上移的补偿），实测 lift={lift}"
+    );
+}
+
 #[test]
 fn synthetic_bold_is_weight_gated_and_applies_to_all_scripts() {
     use crate::text::GlyphSource as _;

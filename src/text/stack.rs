@@ -225,16 +225,15 @@ pub fn transform_text(text: &str, transform: TextTransform) -> Cow<'_, str> {
 /// 而三档外扩量不同（1.8 / 1.0 / 0.02*tier）—— 键必须带档位位，否则先栅格化的那份
 /// 位图被别的字号命中，笔画权重随渲染顺序翻转。这与 Dec-5 的 `BOLD_AMOUNT_MASK`
 /// 是同一个教训（编码见 git 历史）。
-fn bold_atlas_px(tier: u32, display_px: f32, weight: u16) -> u32 {
-    // 与 `AbGlyphSource::set_synthetic_bold` 同一条判据：>24px 只按字重，
-    // <=24px 一律补（小字 stem darkening）。
-    let want_bold = weight > 400 || display_px <= STEM_DARKEN_MAX_PX;
-    if !want_bold {
+fn bold_atlas_px(tier: u32, display_px: f32, _weight: u16) -> u32 {
+    // 与 `AbGlyphSource::set_synthetic_bold` 同一条判据：**只有 <=24px 才补**
+    // （小字 stem darkening 的两档几何外扩）。>24px 一律 d=0 —— 2026-12-10
+    // 按用户指定的 12-05 目标图整体退回 Dec-5，此时再按字重给 >24px 编加粗键
+    // 只会存一份与 plain 完全相同的位图（白占图集）。
+    if display_px > STEM_DARKEN_MAX_PX {
         return tier;
     }
-    let amount = if display_px > STEM_DARKEN_MAX_PX {
-        3u32 << 27 // d = 0.02 * tier（随档位变，键里已有 tier）
-    } else if display_px <= 16.0 {
+    let amount = if display_px <= 16.0 {
         1u32 << 27 // d = 1.8
     } else {
         2u32 << 27 // d = 1.0

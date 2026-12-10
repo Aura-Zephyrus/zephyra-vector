@@ -456,13 +456,56 @@ fn hero_dilation_ablation() {
         let tier = sdf_tier(48.0);
         let w_mask = q.mask.w();
         let emb = q.mask.embolden();
-        // A：当前配置（weight 600 → d = 0.02·tier = 2.56）
+        // 用**裸 AbGlyphSource + set_synthetic_bold_px** 强制外扩量做 A/B，
+        // 不再依赖 `set_synthetic_bold` 的公式 —— 2026-12-10 起 >24px 恒为
+        // d=0（Dec-5），借字重已经造不出对照档；直接给旋钮值才能永久 A/B。
+        // 字体取 app 同源的 segoeui（拉丁 hero 用它），保证与真机可比。
+        let raw_src = |px: f32| -> Option<zephyra_vector::text::AtlasRaster> {
+            let bytes = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf").ok()?;
+            let mut src =
+                zephyra_vector::text::ab_glyph_source::AbGlyphSource::from_bytes(0, &bytes).ok()?;
+            let sized = TextStyle {
+                size: px,
+                ..TextStyle::default()
+            };
+            let gid = src.glyph_in(ch, &sized).1;
+            src.set_synthetic_bold_px(px);
+            src.rasterize(gid, tier)
+        };
+        let ra = raw_src(2.56); // A：Dec-7 45c8b07 的 >24px 档（0.02·tier）
         stack.source_mut().set_synthetic_bold(48.0, 600);
-        let ra = stack.source_mut().rasterize_in(g.font_id, g.glyph_id, tier);
-        // B：Dec-5 行为（>24px 且 weight<=400 → d = 0，需借 400 字重触发）
-        stack.source_mut().set_synthetic_bold(48.0, 400);
-        let rb = stack.source_mut().rasterize_in(g.font_id, g.glyph_id, tier);
-        stack.source_mut().set_synthetic_bold(48.0, 600); // 还原
+        let rb = raw_src(0.0); // B：Dec-5 行为（>24px 一律 0）
+                               // ── 对账：外扩线段的 bbox 与 coverage 盒（[0,w)×[0,h)）差多少 ──
+                               // `outline_contours` 会把轮廓 min 归一化到 (0,0)（origin 被抵消），
+                               // 所以线段的实际落点只由「轮廓自身 bbox + offset_contours 的 d」决定，
+                               // 与 `bounds` 放大后的 coverage 盒没有对齐机制。
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+            let upem = rustybuzz::ttf_parser::Face::parse(&bytes, 0)
+                .map(|f| f.units_per_em() as f32)
+                .unwrap_or(2048.0);
+            let contours = zephyra_vector::text::msdf::outline_contours(
+                &bytes,
+                g.glyph_id as u16,
+                tier as f32 / upem,
+                (0.0, 0.0),
+                &[],
+            );
+            let bold = zephyra_vector::text::synthetic_bold::offset_contours(&contours, 2.56);
+            let segs = zephyra_vector::text::msdf::segments_from_contours(&bold);
+            if !segs.is_empty() {
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for s in &segs {
+                    x0 = x0.min(s.a.0).min(s.b.0);
+                    y0 = y0.min(s.a.1).min(s.b.1);
+                    x1 = x1.max(s.a.0).max(s.b.0);
+                    y1 = y1.max(s.a.1).max(s.b.1);
+                }
+                eprintln!(
+                    "[abl] '{ch}' 外扩线段 bbox = ({x0:.2},{y0:.2})..({x1:.2},{y1:.2})，\
+                     coverage 盒应为 (0,0)..(?,?)；线段应落在外扩 bounds 内"
+                );
+            }
+        }
         let (Some(ra), Some(rb)) = (ra, rb) else {
             eprintln!("[abl] '{ch}' 栅格化失败");
             continue;
@@ -486,10 +529,33 @@ fn hero_dilation_ablation() {
             };
             let mx = pad + r.width as usize / 2;
             let mut line = String::new();
+            let mut aline = String::new();
             for y in 0..pad {
-                line.push_str(&format!(" {:.2}", m(mx, y)));
+                let i = (y * pw + mx) * 4;
+                if i + 3 < r.sdf.len() {
+                    line.push_str(&format!(" {:.2}", m(mx, y)));
+                    aline.push_str(&format!(" {:.2}", r.sdf[i + 3] as f32 / 255.0));
+                }
             }
-            eprintln!("[abl] '{ch}' {label} 顶 padding(中线x={mx}): {line}");
+            eprintln!("[abl] '{ch}' {label} 顶 padding(中线x={mx}) RGB-median: {line}");
+            eprintln!("[abl] '{ch}' {label} 顶 padding(中线x={mx}) A(真实SDF): {aline}");
+            // core 中列前 14 行：RGB 边缘 vs A 边缘的位置差（对齐判据）
+            let mut rl = String::new();
+            let mut al = String::new();
+            for y in pad..pad + 14 {
+                let i = (y * pw + mx) * 4;
+                if i + 3 < r.sdf.len() {
+                    let (rr, gg, bb) = (
+                        r.sdf[i] as f32 / 255.0,
+                        r.sdf[i + 1] as f32 / 255.0,
+                        r.sdf[i + 2] as f32 / 255.0,
+                    );
+                    rl.push_str(&format!(" {:.2}", rr.min(gg).max(rr.max(gg).min(bb))));
+                    al.push_str(&format!(" {:.2}", r.sdf[i + 3] as f32 / 255.0));
+                }
+            }
+            eprintln!("[abl] '{ch}' {label} core 首 14 行 RGB: {rl}");
+            eprintln!("[abl] '{ch}' {label} core 首 14 行 A  : {al}");
             let my = pad + r.height as usize / 2;
             let mut line = String::new();
             for x in 0..pad {

@@ -689,21 +689,22 @@ impl GlyphSource for AbGlyphSource {
             .as_scaled(scale)
             .h_advance(GlyphId(glyph_id.min(u16::MAX as u32) as u16))
     }
-    fn set_synthetic_bold(&mut self, display_px: f32, weight: u16) {
-        // 2026-12-09 恢复 Dec-5 的小字档位量：<=16px 1.8、17~24px 1.0（图集位图像素，
-        // 不分字族字重）；>24px 只按字重门控（45c8b07 的改进，保留）。
+    fn set_synthetic_bold(&mut self, display_px: f32, _weight: u16) {
+        // 2026-12-10 精确恢复 Dec-5（用户指定 12-05 截图为目标观感）：
+        // **>24px 一律不外扩**，只保留 <=16px 1.8 / 17~24px 1.0 两档
+        // （图集位图像素，不分字重、不分字族）。
         //
-        // 为什么不用 0.02·tier 一档到底：sdf_tier 对 <=128px 一律返回 128，于是 13px
-        // 与 48px 同档同量 2.56 —— 比 Dec-5 的 1.8 多 42%，在小字 lo=0 的刀尖上直接把
-        // 笔画推成糊块（2026-12-09 真机：按钮/复选框、DemoPane 三处截图）。
-        // Dec-5 的校准依据（128 档 d=1.8 对标 Edge 静态 MiSans wght700 墨量：
-        // d=0 runMean 2.235 / d=1.8 3.080 / d=2 3.152）保留在 git 历史。
+        // 这是 git `45c8b07~1`（Dec-5）的原样逻辑。45c8b07 曾把它改成
+        // 「>24px 且 weight>400 时 0.02·tier」，0d099c4 又保留该门控；
+        // 2026-12-10 用户拿 12-05 目标图比对 hero "ZephyraUI" 48px/600，
+        // 追报「'ep' 的上方还是看起来有问题」后决定整体退回到 Dec-5。
+        //
+        // >24px 的粗感只由 `stack::effective_embolden` 的逐字形重量差
+        // （SDF 阈值偏移）承担，不再做几何外扩；小字两档的校准依据
+        // （128 档 d=1.8 对标 Edge 静态 MiSans wght700 墨量：
+        // d=0 runMean 2.235 / d=1.8 3.080 / d=2 3.152）在 git 历史。
         let d = if display_px > super::stack::STEM_DARKEN_MAX_PX {
-            if weight <= 400 {
-                0.0
-            } else {
-                0.02 * super::sdf::sdf_tier(display_px) as f32
-            }
+            0.0
         } else if display_px <= 16.0 {
             1.8
         } else {
@@ -801,23 +802,29 @@ impl GlyphSource for AbGlyphSource {
         // 图集条目并推进光标（步进仍由 `advance` 给出）。
         let outlined = scaled.outline_glyph(id.with_scale(scale))?;
 
-        let bounds = outlined.px_bounds();
-        // ⚠ 尺寸必须用**截断**，不是 `ceil`。
+        let raw = outlined.px_bounds();
+        // ⚠ 几何外扩必须连 bounds 一起放大（2026-12-10 缺陷修复）。
         //
-        // `ab_glyph` 的 `OutlinedGlyph::draw` 内部是这样开栅格器的（0.2.32，`outlined.rs`）：
+        // 旧代码用**未外扩轮廓**的 `px_bounds` 定 w/h，却把 `offset_contours`
+        // 之后（向外多出 `synthetic_bold_px`）的轮廓栅格化进同一个缓冲区 ——
+        // 外扩量被整份裁掉。实测症状：`synthetic_bold_px` 2.56 与 0 两档的
+        // core 尺寸**完全相同**（'e' 都是 56×68），且图集 padding 区（轮廓外
+        // 8 纹素）的距离场退化成**平坦 0.00**，而 d=0 是正确梯度 0.00→0.36
+        // —— edge segments 与 coverage 不一致的典型后果。hero 48px/600 的
+        // 'e'/'p' 顶部观感问题（用户 12-10 追报）即源于此。
         //
-        // ```text
-        // let (w, h) = (self.px_bounds.width() as usize,   // `as usize` = 截断
-        //               self.px_bounds.height() as usize);
-        // let offset = self.glyph.position - self.px_bounds.min;
-        // Rasterizer::new(w, h)
-        // ```
-        //
-        // 也就是说回调收到的坐标**已经在** `[0, w) × [0, h)` 里，`w`/`h` 是截断值。
-        // 若这里按 `ceil` 分配缓冲区并按 `ceil` 报尺寸，多出来的那一行/一列
-        // **永远是 0** —— 而图集会把它们当作这个字形的一部分写进去，于是屏幕上
-        // 每个字形边缘都出现一条上一个字形的残留。
-        let (w, h) = (bounds.width() as u32, bounds.height() as u32);
+        // 修法：bounds 四边各外扩 `synthetic_bold_px`，origin 同步左上移，
+        // `offset` 用新 origin 补偿 —— 字形落点不变，外扩真正生效。
+        let inflate = self.synthetic_bold_px;
+        let origin = (raw.min.x - inflate, raw.min.y - inflate);
+        // ⚠ 尺寸必须用**截断**，不是 `ceil`（与 ab_glyph 0.2.32 `OutlinedGlyph::draw`
+        // 的 `px_bounds.width() as usize` 一致）：回调坐标**已经在** `[0,w)×[0,h)`
+        // 里，按 ceil 分配会多出一行/一列永为 0 的残行，图集把它当字形一部分
+        // 写进去，屏幕上每个字形边缘都出现一条上一个字形的残留。
+        let (w, h) = (
+            (raw.max.x + inflate - origin.0) as u32,
+            (raw.max.y + inflate - origin.1) as u32,
+        );
         if w == 0 || h == 0 {
             return None;
         }
@@ -845,17 +852,28 @@ impl GlyphSource for AbGlyphSource {
         let (coverage, segments) = if self.synthetic_bold_px > 0.0 {
             // 静态 CJK 字体没有 `wght` 轴：从**现有轮廓**派生一份更粗实例。
             // 覆盖率与 MSDF 线段必须一起换，否则 RGB 中位数与 alpha SDF 会错位。
+            // origin 用**外扩后**的 bounds.min：bounds 已随 inflate 放大，
+            // 外扩轮廓因此完整落进缓冲区（不再被裁）。
             let contours = outline_contours(
                 self.font.as_slice(),
                 id.0,
                 px_per_unit,
-                (bounds.min.x, bounds.min.y),
+                origin,
                 &self.applied_variations,
             );
             let bold = offset_contours(&contours, self.synthetic_bold_px);
             if bold.is_empty() {
                 (coverage, Vec::new())
             } else {
+                // `outline_contours` 会把轮廓 min 归一化到 (0,0)（其内部的
+                // min-shift 抵消了 origin 参数），所以外扩后的线段相对**放大后**
+                // 的 coverage 盒还差一个 `inflate` 的左上偏移。必须整体 +inflate
+                // 平移，线段才与 coverage 墨迹对齐 —— 否则 assign_colors 的
+                // 法线探测会落空、RGB 距离场退化成二值（见 msdf.rs 的修复）。
+                let bold: Vec<Vec<(f32, f32)>> = bold
+                    .iter()
+                    .map(|c| c.iter().map(|&(x, y)| (x + inflate, y + inflate)).collect())
+                    .collect();
                 let cov = rasterize_contours(&bold, w, h);
                 let segs = segments_from_contours(&bold);
                 (cov, segs)
@@ -865,7 +883,7 @@ impl GlyphSource for AbGlyphSource {
                 self.font.as_slice(),
                 id.0,
                 px_per_unit,
-                (bounds.min.x, bounds.min.y),
+                origin,
                 &self.applied_variations,
             );
             (coverage, segments)
@@ -884,7 +902,7 @@ impl GlyphSource for AbGlyphSource {
             // 于是 core 的公式也跟着反，每个字形的顶部贴到基线上（同一行基线错开、
             // descender 消失）。整数部分保留：位图从 `floor(min)` 开始，dst 必须与
             // 位图严格对齐，否则小字号下整体偏一个像素。
-            offset: Point::new(bounds.min.x.floor(), bounds.min.y.floor()),
+            offset: Point::new(origin.0.floor(), origin.1.floor()),
             width: w,
             height: h,
             // 三通道 MSDF（RGB）+ 真实 SDF 灰度副本（alpha）。
