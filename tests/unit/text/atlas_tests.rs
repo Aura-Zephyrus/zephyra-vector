@@ -1266,3 +1266,96 @@ fn default_policy_excludes_blank_entries_from_denominator() {
     assert_eq!(noop.dropped, 0, "空白字形永远放得下，不该淘汰");
     assert!(noop.survivors.is_empty());
 }
+
+/// 把单字节墨量图包装成 MSDF 的 RGBA padded 位图（四通道同值，A = 墨量）。
+/// 2026-12-10：min_gap_half_px 的护栏扫描按 A 通道判墨，测试走和生产一致的格式。
+fn padded_rgba(ink: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let (pad, mw) = (SDF_PADDING as usize, (w + 2 * SDF_PADDING) as usize);
+    let mut out = vec![0u8; mw * (h + 2 * SDF_PADDING) as usize * RGBA];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let v = ink[y * w as usize + x];
+            let i = ((y + pad) * mw + x + pad) * RGBA;
+            out[i] = v;
+            out[i + 1] = v;
+            out[i + 2] = v;
+            out[i + 3] = v;
+        }
+    }
+    out
+}
+
+/// 两根竖墨（各 3 纹素宽）+ 中间 gap 纹素内缝的墨量图（2026-12-10 护栏专用）。
+/// 宽度随 gap 走：左留 2 纹素边、右留 2 纹素边。
+fn two_bars_rgba(gap: usize) -> AtlasRaster {
+    let w = (2 + 3 + gap + 3 + 2) as u32;
+    let h = 16u32;
+    let mut ink = vec![0u8; (w * h) as usize];
+    let x0 = 2usize;
+    for y in 0..h as usize {
+        for x in x0..x0 + 3 {
+            ink[y * w as usize + x] = 255;
+        }
+        for x in x0 + 3 + gap..x0 + 3 + gap + 3 {
+            ink[y * w as usize + x] = 255;
+        }
+    }
+    AtlasRaster {
+        offset: Point::new(0.0, 0.0),
+        width: w,
+        height: h,
+        sdf: padded_rgba(&ink, w, h),
+        spread: SDF_SPREAD,
+        base_px: SDF_BASE_PX as f32,
+        is_bitmap: false,
+    }
+}
+
+/// 2026-12-10 回归（用户 17:34 追贴的「要」：密字形内缝被阈值补墨糊死）：
+/// 图集插入时扫出的最窄内缝半宽，必须随位图进 AtlasGlyph，供
+/// stack::effective_embolden 帽住小字号 CJK 的 mbolden。
+#[test]
+fn min_gap_half_px_rides_into_the_atlas_entry() {
+    let mut atlas = GlyphAtlas::new();
+    // 3 纹素内缝 → 半宽 1.5（「要」的覀四格就是这一档）。
+    let e = atlas
+        .get_or_insert(0, 1, 128, Some(two_bars_rgba(3)))
+        .expect("两根竖墨应能入图集");
+    assert!(
+        (e.min_gap_half_px - 1.5).abs() < 0.01,
+        "3 纹素内缝的半宽应为 1.5，实测 {}",
+        e.min_gap_half_px
+    );
+    // 12 纹素内缝 → 半宽 6.0（「开」的廾中缝这一档，护栏不帽 0.25）。
+    let e = atlas
+        .get_or_insert(0, 2, 128, Some(two_bars_rgba(12)))
+        .expect("宽缝字形应能入图集");
+    assert!(
+        (e.min_gap_half_px - 6.0).abs() < 0.01,
+        "12 纹素内缝的半宽应为 6.0，实测 {}",
+        e.min_gap_half_px
+    );
+    // 缓存命中也要带出护栏值（每帧都走这条路径）。
+    let e2 = atlas
+        .get_or_insert(0, 1, 128, None)
+        .expect("缓存命中应返回既有条目");
+    assert!(
+        (e2.min_gap_half_px - 1.5).abs() < 0.01,
+        "缓存命中应带出 min_gap_half_px，实测 {}",
+        e2.min_gap_half_px
+    );
+}
+
+/// 没有内缝的字形（一整块墨）护栏不生效：半宽 = +inf。
+#[test]
+fn min_gap_half_px_is_infinite_without_a_counter() {
+    let mut atlas = GlyphAtlas::new();
+    let e = atlas
+        .get_or_insert(0, 3, 128, Some(raster(16, 16, Point::new(0.0, 0.0))))
+        .expect("实心块应能入图集");
+    assert!(
+        e.min_gap_half_px.is_infinite(),
+        "实心字形没有内缝，护栏应为 +inf，实测 {}",
+        e.min_gap_half_px
+    );
+}

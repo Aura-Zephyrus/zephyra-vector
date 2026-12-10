@@ -754,7 +754,7 @@ fn stem_darkening_is_a_raw_cjk_constant() {
     // `0.5 - 0.25 - 0.25 = 0` 恰好不转负；上限一旦回到 0.5，整行糊成灰块。
     let base = TextStyle::default();
     for px in [11.0f32, 13.0, 16.0, 20.0, 24.0] {
-        let emb = super::effective_embolden(&base, 0.0, px, true);
+        let emb = super::effective_embolden(&base, 0.0, px, true, f32::INFINITY);
         assert_eq!(emb, SMALL_TEXT_EMBOLDEN, "px={px} CJK 拿原值");
         // 复刻 emit 侧：固定 AA 带 → w = band / (2·spread·scale)，再钉 0.25。
         let scale = px / sdf_tier(px) as f32;
@@ -765,7 +765,7 @@ fn stem_darkening_is_a_raw_cjk_constant() {
         );
     }
     assert_eq!(
-        super::effective_embolden(&base, 0.0, 40.0, true),
+        super::effective_embolden(&base, 0.0, 40.0, true, f32::INFINITY),
         0.0,
         "大字号不补墨"
     );
@@ -777,19 +777,74 @@ fn stem_darkening_applies_to_cjk_only() {
     let base = TextStyle::default();
     for px in [11.0f32, 13.0, 16.0, 20.0, 24.0] {
         assert_eq!(
-            super::effective_embolden(&base, 0.0, px, true),
+            super::effective_embolden(&base, 0.0, px, true, f32::INFINITY),
             SMALL_TEXT_EMBOLDEN,
             "px={px} CJK 应补墨"
         );
         assert_eq!(
-            super::effective_embolden(&base, 0.0, px, false),
+            super::effective_embolden(&base, 0.0, px, false, f32::INFINITY),
             0.0,
             "px={px} 拉丁小字不补"
         );
     }
     assert_eq!(
-        super::effective_embolden(&base, 0.0, 40.0, true),
+        super::effective_embolden(&base, 0.0, 40.0, true, f32::INFINITY),
         0.0,
         "大字号不补墨"
+    );
+}
+
+/// 2026-12-10 回归（用户 17:34 追贴的「要」）：阈值补墨不能把密字形的内缝糊死。
+///
+/// 「要」14px 的覀四格内缝 3 纹素（半宽 1.5）—— mb = 0.25 每侧推
+///  .25 * 2 * 8 = 4 纹素，缝整条糊死、竖画胀成黑团；护栏要求每侧生长
+/// <= 半宽，即 mb <= half / (2 * spread)，密字形据此被帽到 ~0.094。
+#[test]
+fn stem_darkening_is_capped_by_the_narrowest_counter() {
+    let base = TextStyle::default();
+    // 「要」这一档：3 纹素缝 → emb 帽到 0.140625（半宽 1.5 × 1.5 / 16）。
+    let capped = super::effective_embolden(&base, 0.0, 14.0, true, 1.5);
+    assert!(
+        (capped - 0.140625).abs() < 1e-6,
+        "3 纹素内缝（半宽 1.5）应把 emb 帽到 0.140625，实测 {capped}"
+    );
+    // 每侧生长落在实测分离区间（探针扫参 0.16 仍可辨）之内。
+    let growth = capped * 2.0 * SDF_SPREAD;
+    assert!(
+        (growth - 2.25).abs() < 1e-6,
+        "帽后每侧生长 {growth} 应为半宽的 1.5 倍 2.25"
+    );
+    // 「开」这一档：12 纹素缝（半宽 6）→ 护栏不咬，保持原值。
+    assert_eq!(
+        super::effective_embolden(&base, 0.0, 14.0, true, 6.0),
+        SMALL_TEXT_EMBOLDEN,
+        "宽缝字形（半宽 6）不该被帽"
+    );
+    // 没有内缝（实心块）+inf → 同样不咬。
+    assert_eq!(
+        super::effective_embolden(&base, 0.0, 14.0, true, f32::INFINITY),
+        SMALL_TEXT_EMBOLDEN,
+        "无内缝字形不该被帽"
+    );
+    // 显示缩放不移动护栏（护栏在基准像素域，与 px 无关）。
+    assert!(
+        (super::effective_embolden(&base, 0.0, 13.0, true, 1.5) - 0.140625).abs() < 1e-6,
+        "13px 与 14px 同一密字形应帽到同一值"
+    );
+    // 拉丁永不补墨，护栏无关。
+    assert_eq!(
+        super::effective_embolden(&base, 0.0, 14.0, false, 1.5),
+        0.0,
+        "拉丁不补墨"
+    );
+    // 调用方显式 embolden 永远赢过护栏。
+    let explicit = TextStyle {
+        embolden: Some(0.9),
+        ..TextStyle::default()
+    };
+    assert_eq!(
+        super::effective_embolden(&explicit, 0.0, 14.0, true, 1.5),
+        0.9,
+        "显式 embolden 优先于护栏"
     );
 }

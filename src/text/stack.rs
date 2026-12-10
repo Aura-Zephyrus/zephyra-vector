@@ -250,6 +250,9 @@ fn effective_embolden(
     glyph_embolden: f32,
     display_px: f32,
     is_cjk: bool,
+    // 字形最窄内缝半宽（基准像素，`AtlasGlyph::min_gap_half_px`）。阈值补墨的
+    // 增长不能把它糊死 —— 密字形（如「要」的覀四格）的缝只有 4~5 纹素。
+    min_gap_half_px: f32,
 ) -> f32 {
     if let Some(v) = style.embolden {
         return v;
@@ -268,7 +271,16 @@ fn effective_embolden(
     // `aa` 被钉在 0.25，`0.5 - 0.25 - 0.25 = 0` 恰好不转负（上限回到 0.5 就会
     // 整行糊成灰块，2026-12 真机回归，`stack_tests` 有钉）。
     if is_cjk {
-        SMALL_TEXT_EMBOLDEN
+        // 2026-12-10 护栏：`emb` 每个值单位把笔画边缘外推 `2 * spread` 基准像素
+        // （`smoothstep` 的 50% 点从 `0.5` 移到 `0.5 - emb`）。用户 17:34 追贴的
+        // 「要」（accent 按钮标签，15px/400 黑字）实测：`emb = 0.25` 每侧推
+        // 4 纹素，覀 四格 3 纹素的内缝整条糊死、竖画胀成 5px 黑团。
+        //
+        // 上限 = 最窄内缝半宽的 1.5 倍：探针扫参（FG_EMB 0 / 0.08 / 0.16）显示
+        // 这一档密字形的结构仍保持可辨（缝的 AA 凹陷还在，参照图同构），字重也
+        // 贴近参照；再往上（0.25）就糊。1.5 是实测分离区间中点，不是推导值。
+        let cap = 1.5 * min_gap_half_px / (2.0 * SDF_SPREAD);
+        SMALL_TEXT_EMBOLDEN.min(cap)
     } else {
         0.0
     }
@@ -1864,14 +1876,22 @@ impl<S: GlyphSource> TextRender for TextStack<S> {
                                 Some(order) => GlyphMask::LcdMsdf {
                                     w,
                                     embolden: effective_embolden(
-                                        style, g.embolden, display_px, is_cjk,
+                                        style,
+                                        g.embolden,
+                                        display_px,
+                                        is_cjk,
+                                        entry.min_gap_half_px,
                                     ),
                                     order,
                                 },
                                 None => GlyphMask::Msdf {
                                     w,
                                     embolden: effective_embolden(
-                                        style, g.embolden, display_px, is_cjk,
+                                        style,
+                                        g.embolden,
+                                        display_px,
+                                        is_cjk,
+                                        entry.min_gap_half_px,
                                     ),
                                 },
                             }

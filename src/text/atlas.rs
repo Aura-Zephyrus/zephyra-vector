@@ -321,6 +321,72 @@ fn padded_size(e: &Entry) -> (u32, u32) {
     (e.width + p, e.height + p)
 }
 
+/// 扫 padded MSDF 位图的**核心区**（去掉 padding），找最窄的「两侧都是墨」的
+/// 内缝，返回半宽（基准像素）。
+///
+/// 只认 A 通道（真实 SDF 灰度副本）>= 128 的纹素为墨。<= [`GAP_NOISE`] 纹素
+/// 的缝是栅格化毛刺，忽略；一条缝都没有的字形（「一」粗横、无计数器）返回
+/// `f32::INFINITY` —— 那种字形吃不糊，护栏不生效。
+///
+/// 用途见 [`AtlasGlyph::min_gap_half_px`]：`stack::effective_embolden` 用它把
+/// 小字号 CJK 的阈值补墨帽到「不会把内缝糊死」。
+fn min_gap_half_px(sdf: &[u8], padding: usize, w: usize, h: usize) -> f32 {
+    /// 栅格化毛刺：<=2 纹素的"缝"不视为结构缝（14px 下 0.22 显示 px，看不见）。
+    const GAP_NOISE: u32 = 2;
+    /// A 通道 >= 128 算墨（与 `msdf::generate` 的 `inside` 同阈）。
+    const INK: u8 = 128;
+    if w == 0 || h == 0 {
+        return f32::INFINITY;
+    }
+    let stride = w + 2 * padding;
+    let texels = stride * (h + 2 * padding);
+    // 位图两种格式都认：RGBA（MSDF，墨量看 A 通道）与 R8（单通道 SDF，字节即值）。
+    // 用长度判格式，别猜。
+    let (a, ok) = if sdf.len() >= texels * RGBA {
+        (
+            (|sdf: &[u8], i: usize| sdf[i * RGBA + 3]) as fn(&[u8], usize) -> u8,
+            true,
+        )
+    } else if sdf.len() >= texels {
+        (
+            (|sdf: &[u8], i: usize| sdf[i]) as fn(&[u8], usize) -> u8,
+            true,
+        )
+    } else {
+        ((|_: &[u8], _: usize| 0u8) as fn(&[u8], usize) -> u8, false)
+    };
+    if !ok {
+        return f32::INFINITY;
+    }
+    let a = |x: usize, y: usize| a(sdf, y * stride + x);
+    let mut best = u32::MAX;
+    // 行扫 + 列扫各一遍：横缝在行扫里现形，竖缝在列扫里现形。
+    for pass in 0..2 {
+        let (outer, inner) = if pass == 0 { (h, w) } else { (w, h) };
+        for o in (padding..padding + outer).step_by(1) {
+            let mut run = 0u32;
+            let mut seen_ink = false;
+            for i in padding..padding + inner {
+                let (x, y) = if pass == 0 { (i, o) } else { (o, i) };
+                if a(x, y) >= INK {
+                    if seen_ink && run > GAP_NOISE {
+                        best = best.min(run);
+                    }
+                    seen_ink = true;
+                    run = 0;
+                } else if seen_ink {
+                    run += 1;
+                }
+            }
+        }
+    }
+    if best == u32::MAX {
+        f32::INFINITY
+    } else {
+        best as f32 * 0.5
+    }
+}
+
 /// shelf packer 的游标状态。
 ///
 /// 抽成一个类型，是为了让「逐个追加」与「整批重排」共用**同一份**换行规则 ——
@@ -417,6 +483,14 @@ pub struct AtlasGlyph {
     pub spread: f32,
     /// 生成时的基准字号（em 像素）。绘制端用它算显示缩放 `字号 / base_px`。
     pub base_px: f32,
+    /// 字形最窄**内缝**的半宽（基准像素）——阈值补墨（`GlyphMask::embolden`）的护栏。
+    ///
+    /// `embolden` 每个值单位把笔画边缘向外推 `2 * spread` 基准像素（`smoothstep`
+    /// 的 50% 点从 `0.5` 移到 `0.5 - emb`）。一条宽 G 的内缝，在两侧笔画各被推
+    /// `emb * 2 * spread` 后闭合。14px 的密字形（如「要」的覀四格）内缝只有
+    /// 4~5 纹素，`emb = 0.25` 一推就是 4 纹素/侧 —— 缝整条糊死，竖画胀成黑团
+    /// （用户 12-10 17:34 追贴）。没有内缝的字形（如「一」）为 `f32::INFINITY`。
+    pub min_gap_half_px: f32,
 }
 
 /// 字形图集。
@@ -570,6 +644,7 @@ impl GlyphAtlas {
                 spread: SDF_SPREAD,
                 base_px: SDF_BASE_PX as f32,
                 is_bitmap: false,
+                min_gap_half_px: f32::INFINITY,
             };
             self.glyphs.insert(
                 key,
@@ -604,6 +679,18 @@ impl GlyphAtlas {
         self.write_sdf(x, y, sdf_w, sdf_h, &r.sdf);
         self.revision += 1;
 
+        // 最窄内缝在**插入时**扫一次（不是每帧）：护栏值随位图进 AtlasGlyph，
+        // 缓存命中原样带出，glyph_quads 据此帽住小字号 CJK 的阈值补墨。
+        let gap_half = if r.is_bitmap {
+            f32::INFINITY
+        } else {
+            min_gap_half_px(
+                &r.sdf,
+                SDF_PADDING as usize,
+                r.width as usize,
+                r.height as usize,
+            )
+        };
         let entry = AtlasGlyph {
             uv: Rect::new(ink_x as f32, ink_y as f32, r.width as f32, r.height as f32),
             size: Size::new(r.width as f32, r.height as f32),
@@ -611,6 +698,7 @@ impl GlyphAtlas {
             spread: r.spread,
             base_px: r.base_px,
             is_bitmap: r.is_bitmap,
+            min_gap_half_px: gap_half,
         };
         self.glyphs.insert(
             key,

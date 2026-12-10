@@ -232,16 +232,19 @@ struct Case {
 fn cases() -> Vec<Case> {
     vec![
         // 用户 12-09 20:06 两张问题图 + 此前追报的走字
+        // 字重对齐真机（2026-12-10 get_props 实测）：nav-label-footer 是 14px/500
+        // —— weight > 400 走 emb=0 分支，阈值补墨与护栏都不生效，粗细全由图位
+        // 外扩决定；用户接受的 94f4eaf 状态正是这一档。
         Case {
             ch: '设',
             px: 14.0,
-            weight: 400,
+            weight: 500,
             label: "nav-footer 设置L",
         },
         Case {
             ch: '置',
             px: 14.0,
-            weight: 400,
+            weight: 500,
             label: "nav-footer 设置R",
         },
         Case {
@@ -262,6 +265,15 @@ fn cases() -> Vec<Case> {
             px: 14.0,
             weight: 400,
             label: "index-desc 开关R",
+        },
+        // 用户 12-10 17:34 追贴：控件页「主要」按钮标签（accent：近白底 + 黑字，
+        // text.btn-label.accent → @background_100）14px。参照图显示密字形（覀 四格）
+        // 的竖画应是 1px 细线，当前渲染胀成 5px 黑团 —— 过度补墨样本。
+        Case {
+            ch: '要',
+            px: 15.0,
+            weight: 400,
+            label: "btn-label accent 要",
         },
         Case {
             ch: 'e',
@@ -335,14 +347,26 @@ fn dec5_synthetic_bold(display_px: f32, weight: u16) -> f32 {
     }
 }
 
+/// 图集条目元数据（2026-12-10 从 7 元组提出来 —— 元组再加就该骂了）。
+#[derive(Debug, Clone, Copy)]
+struct EntryMeta {
+    key: &'static str,
+    /// 最窄内缝半宽（基准纹素，护栏输入）
+    gap_half: f32,
+    uv_x: f32,
+    uv_y: f32,
+    core_w: f32,
+    core_h: f32,
+    spread: f32,
+}
+
 /// 找图集条目：WT 在 400 字重下用 plain 键，>400 用加粗键（带档位位）。
-/// 返回 (键名, uv.x, uv.y, core.w, core.h, spread, is_bitmap)。
 fn find_entry(
     atlas: &zephyra_vector::text::GlyphAtlas,
     fid: u32,
     gid: u32,
     tier: u32,
-) -> Option<(&'static str, f32, f32, f32, f32, f32, bool)> {
+) -> Option<EntryMeta> {
     const BOLD: u32 = 1u32 << 31;
     let cands = [
         (tier, "plain"),
@@ -352,15 +376,15 @@ fn find_entry(
     ];
     for (key, name) in cands {
         if let Some(e) = atlas.get(fid, gid, key) {
-            return Some((
-                name,
-                e.uv.x,
-                e.uv.y,
-                e.size.width,
-                e.size.height,
-                e.spread,
-                e.is_bitmap,
-            ));
+            return Some(EntryMeta {
+                key: name,
+                gap_half: e.min_gap_half_px,
+                uv_x: e.uv.x,
+                uv_y: e.uv.y,
+                core_w: e.size.width,
+                core_h: e.size.height,
+                spread: e.spread,
+            });
         }
     }
     None
@@ -767,12 +791,19 @@ fn forensics() {
         let atlas = stack.atlas();
         let side = atlas.size() as usize;
         let pixels = atlas.pixels().to_vec();
-        let Some((key_name, uvx, uvy, cw, chh, spread, _is_bmp)) =
-            find_entry(atlas, g.font_id, g.glyph_id, tier)
-        else {
+        let Some(meta) = find_entry(atlas, g.font_id, g.glyph_id, tier) else {
             eprintln!("[fg] 图集无条目，跳过");
             continue;
         };
+        let EntryMeta {
+            key: key_name,
+            gap_half,
+            uv_x: uvx,
+            uv_y: uvy,
+            core_w: cw,
+            core_h: chh,
+            spread,
+        } = meta;
         let pad = SDF_PADDING as f32;
         let (ox, oy) = (uvx - pad, uvy - pad);
         let (pw, ph) = (cw + 2.0 * pad, chh + 2.0 * pad);
@@ -790,6 +821,16 @@ fn forensics() {
             g.glyph_id,
             case.px / 128.0,
         );
+        // 2026-12-10 内缝护栏：图集插入时扫的最窄内缝半宽（基准纹素），以及
+        // ffective_embolden 据此算出的 emb 上限（窄缝清单在 2b 段位图就绪后打）。
+        {
+            let cap = 1.5 * gap_half / (2.0 * 8.0);
+            eprintln!(
+                "[gap] 最窄内缝半宽={gap_half:.2}纹素 → emb 护栏 cap={cap:.4}；\
+                 实际emit emb={:.4}（SMALL_TEXT_EMBOLDEN=0.25 会被帽住）",
+                q.mask.embolden()
+            );
+        }
 
         // ── 2. 位图统计 + ASCII ──
         let px0 = ox as usize;
@@ -857,6 +898,48 @@ fn forensics() {
             col("竖画中列", pwi / 2 + pwi / 5);
         }
 
+        // 2026-12-10 窄缝清单：把所有 <=8 纹素的内缝连位置打出来 —— 确认护栏
+        // 保护的到底是哪个特征（覀 四格 or 女 的缝）。
+        {
+            let pad = SDF_PADDING as usize;
+            // bmp 已经是 padded 尺寸，核心区 = 去掉四周 pad。
+            let (cw, ch) = (pwi - 2 * pad, phi - 2 * pad);
+            let a = |x: usize, y: usize| bmp[(y * pwi + x) * 4 + 3];
+            let mut hits: Vec<(usize, usize, u32)> = Vec::new();
+            for pass in 0..2 {
+                let (outer, inner) = if pass == 0 { (ch, cw) } else { (cw, ch) };
+                for o in pad..pad + outer {
+                    let mut run = 0u32;
+                    let mut seen = false;
+                    let mut start = 0usize;
+                    for i in pad..pad + inner {
+                        let (x, y) = if pass == 0 { (i, o) } else { (o, i) };
+                        if a(x, y) >= 128 {
+                            if seen && run > 2 && run <= 8 {
+                                hits.push((start, o, run));
+                            }
+                            seen = true;
+                            run = 0;
+                        } else if seen {
+                            if run == 0 {
+                                start = i;
+                            }
+                            run += 1;
+                        }
+                    }
+                }
+            }
+            hits.sort_by_key(|h| h.2);
+            let shown: Vec<String> = hits
+                .iter()
+                .take(8)
+                .map(|h| format!("{}纹素@缝起点{}", h.2, h.0))
+                .collect();
+            eprintln!(
+                "[gap] 窄缝清单（<=8纹素，前 8 条，行扫+列扫）: {}",
+                shown.join("  ")
+            );
+        }
         // ── 3. 真值 + 复刻（当前配置） ──
         let inv = 1.0 / side as f32;
         let (uvo_x, uvo_y) = (ox * inv, oy * inv);
