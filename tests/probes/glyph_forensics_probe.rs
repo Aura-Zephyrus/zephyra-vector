@@ -429,6 +429,206 @@ fn evaluate(
     (truth, repl, aa_seen / aa_n.max(1) as f32)
 }
 
+/// hero 48px/600 几何外扩消融：d=2.56（当前 >24px 字重门控档，0.02·tier）
+/// vs d=0（Dec-5 行为，>24px 一律 0）。同一 emb、同一 shader 数学，只换位图，
+/// 回答「hero 顶部观感（硬条 / 散点 / 茎碗断点）是不是外扩造成的」。
+///
+/// 2026-12-10 用户追报「'ep'的上方还是看起来有问题」后的第一枚探针。
+#[test]
+fn hero_dilation_ablation() {
+    let (mut stack, note) = from_system_font_set();
+    eprintln!("[abl] {note}");
+    let style = TextStyle {
+        size: 48.0,
+        family: Some("Geist".to_string()),
+        weight: 600,
+        ..TextStyle::default()
+    };
+    for ch in ['e', 'p'] {
+        let shaped = stack.shape(&ch.to_string(), &style, None);
+        let Some((_t, quads)) =
+            stack.glyph_quads(&shaped, zephyra_vector::core::Point::new(0.0, 0.0), &style)
+        else {
+            continue;
+        };
+        let q = &quads[0];
+        let g = &shaped.lines[0].glyphs[0];
+        let tier = sdf_tier(48.0);
+        let w_mask = q.mask.w();
+        let emb = q.mask.embolden();
+        // A：当前配置（weight 600 → d = 0.02·tier = 2.56）
+        stack.source_mut().set_synthetic_bold(48.0, 600);
+        let ra = stack.source_mut().rasterize_in(g.font_id, g.glyph_id, tier);
+        // B：Dec-5 行为（>24px 且 weight<=400 → d = 0，需借 400 字重触发）
+        stack.source_mut().set_synthetic_bold(48.0, 400);
+        let rb = stack.source_mut().rasterize_in(g.font_id, g.glyph_id, tier);
+        stack.source_mut().set_synthetic_bold(48.0, 600); // 还原
+        let (Some(ra), Some(rb)) = (ra, rb) else {
+            eprintln!("[abl] '{ch}' 栅格化失败");
+            continue;
+        };
+        let run = |label: &str, r: &zephyra_vector::text::AtlasRaster, d: f32| {
+            let pw = r.width as usize + 2 * SDF_PADDING as usize;
+            let ph = r.height as usize + 2 * SDF_PADDING as usize;
+            // 直接栅格化位图的 padding 剖面（排除「图集条目 ≠ 直接栅格化」的可能）
+            let pad = SDF_PADDING as usize;
+            let m = |x: usize, y: usize| -> f32 {
+                let i = (y * pw + x) * 4;
+                if i + 2 >= r.sdf.len() {
+                    return -1.0;
+                }
+                let (a, b, c) = (
+                    r.sdf[i] as f32 / 255.0,
+                    r.sdf[i + 1] as f32 / 255.0,
+                    r.sdf[i + 2] as f32 / 255.0,
+                );
+                a.min(b).max(a.max(b).min(c))
+            };
+            let mx = pad + r.width as usize / 2;
+            let mut line = String::new();
+            for y in 0..pad {
+                line.push_str(&format!(" {:.2}", m(mx, y)));
+            }
+            eprintln!("[abl] '{ch}' {label} 顶 padding(中线x={mx}): {line}");
+            let my = pad + r.height as usize / 2;
+            let mut line = String::new();
+            for x in 0..pad {
+                line.push_str(&format!(" {:.2}", m(x, my)));
+            }
+            eprintln!("[abl] '{ch}' {label} 左 padding(中线y={my}): {line}");
+            let st = bitmap_stats(&r.sdf, pw, ph);
+            // 显示网格 = core·scale（padded 盒同样缩放，与 emit 的 dst 对齐）
+            let sc = 48.0 / r.base_px;
+            let dw = ((pw as f32) * sc).round() as usize;
+            let dh = ((ph as f32) * sc).round() as usize;
+            let (t, c, aa) = evaluate(
+                &r.sdf, pw, ph, 0.0, 0.0, 1.0, 1.0, dw, dh, w_mask, emb, None, 8,
+            );
+            let ts = cov_stats(&t, dw, dh);
+            let cs = cov_stats(&c, dw, dh);
+            eprintln!(
+                "[abl] '{ch}' {label}: core={}x{} ink={} solid={} peak={:.3} | grid={}x{} \
+                 真值 solid={} cov={:.1} | 复刻 solid={} cov={:.1} aa={aa:.4}",
+                r.width,
+                r.height,
+                st.ink,
+                st.solid,
+                st.peak,
+                dw,
+                dh,
+                ts.solid,
+                ts.cov_sum,
+                cs.solid,
+                cs.cov_sum,
+            );
+            let rows: Vec<String> = cs
+                .rows
+                .iter()
+                .zip(cs.rows_idx.iter())
+                .take(8)
+                .map(|(c, y)| format!("{y}:{c:.2}"))
+                .collect();
+            eprintln!("[abl]   复刻前 8 有墨行: {}", rows.join(" "));
+            print_map(label, &c, dw, dh);
+            let _ = d;
+        };
+        run("d=2.56(当前)", &ra, 2.56);
+        run("d=0(Dec-5)", &rb, 0.0);
+    }
+}
+
+/// 检查 hero 字形图集位图的 **padding 区**（轮廓外 8 纹素）SDF 值：
+/// 若 padding 里出现 ≈0.5 的中间值，说明外扩后的 edge segments 泄漏到了
+/// coverage 之外 —— 屏幕上就是字形上方那一排散乱淡纹（用户 12-10 追报的
+/// 「'ep'上方还是看起来有问题」）。
+///
+/// 同时量 core 尺寸：外扩 d>0 时 core 若与 d=0 相同，证明外扩被裁在了
+/// 按**未外扩轮廓**算出的 w/h 里（`ab_glyph_source::rasterize`）。
+#[test]
+fn hero_padding_leak_check() {
+    let (mut stack, note) = from_system_font_set();
+    eprintln!("[pad] {note}");
+    for (ch, px, weight) in [('e', 48.0f32, 600u16), ('p', 48.0, 600)] {
+        let style = TextStyle {
+            size: px,
+            family: Some("Geist".to_string()),
+            weight,
+            ..TextStyle::default()
+        };
+        let shaped = stack.shape(&ch.to_string(), &style, None);
+        let Some((_t, _q)) =
+            stack.glyph_quads(&shaped, zephyra_vector::core::Point::new(0.0, 0.0), &style)
+        else {
+            continue;
+        };
+        let g = &shaped.lines[0].glyphs[0];
+        let tier = sdf_tier(px);
+        let atlas = stack.atlas();
+        let side = atlas.size() as usize;
+        let pixels = atlas.pixels().to_vec();
+        let Some(entry) = atlas.get(g.font_id, g.glyph_id, tier | (1u32 << 31) | (3u32 << 27))
+        else {
+            eprintln!("[pad] '{ch}' 无加粗条目");
+            continue;
+        };
+        let pad = SDF_PADDING as usize;
+        // `entry.uv` 是 **core 原点**（shader_replica_probe 用 `uv - pad` 取 padded 盒）。
+        let cx = entry.uv.x as usize;
+        let cy = entry.uv.y as usize;
+        let cw = entry.size.width as usize;
+        let chh = entry.size.height as usize;
+        eprintln!(
+            "[pad] '{ch}' core={cw}x{chh} padded={}x{} core_uv=({cx},{cy}) padded_uv=({},{})",
+            cw + 2 * pad,
+            chh + 2 * pad,
+            cx - pad,
+            cy - pad
+        );
+        let med = |x: usize, y: usize| -> f32 {
+            let i = (y * side + x) * 4;
+            if i + 2 >= pixels.len() {
+                return -1.0;
+            }
+            let (r, g, b) = (
+                pixels[i] as f32 / 255.0,
+                pixels[i + 1] as f32 / 255.0,
+                pixels[i + 2] as f32 / 255.0,
+            );
+            r.min(g).max(r.max(g).min(b))
+        };
+        // 顶部 padding = core 之上 8 纹理（由外到内），取 core 中线 x
+        let mid_x = cx + cw / 2;
+        eprintln!(
+            "[pad] 顶 padding median（core 中线 x={mid_x}，由外到内 y={}..{}）:",
+            cy - pad,
+            cy - 1
+        );
+        let mut line = String::new();
+        for y in (cy - pad)..cy {
+            line.push_str(&format!(" {:.2}", med(mid_x, y)));
+        }
+        eprintln!("[pad]  {line}");
+        let mid_y = cy + chh / 2;
+        eprintln!(
+            "[pad] 左 padding median（core 中线 y={mid_y}，由外到内 x={}..{}）:",
+            cx - pad,
+            cx - 1
+        );
+        let mut line = String::new();
+        for x in (cx - pad)..cx {
+            line.push_str(&format!(" {:.2}", med(x, mid_y)));
+        }
+        eprintln!("[pad]  {line}");
+        // core 第一行（轮廓顶）对比：外扩后这里应该更"实"
+        eprintln!("[pad] core 首行 median 前 12 纹素:");
+        let mut line = String::new();
+        for x in pad..pad + 12 {
+            line.push_str(&format!(" {:.2}", med(x, pad)));
+        }
+        eprintln!("[pad]  {line}");
+    }
+}
+
 #[test]
 fn forensics() {
     let only = std::env::var("FG_ONLY").ok();
