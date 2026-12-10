@@ -940,6 +940,114 @@ fn forensics() {
                 shown.join("  ")
             );
         }
+        // ── 2c. 栅格化器对账：ab_glyph 原生覆盖 vs offset_contours+rasterize_contours ──
+        // 2026-12-10 夜：用户放大「要」的上部（覀）——框顶/框底横在位图里只有
+        // ~4 纹素高（顶横 12 纹素），屏上断口+糊带。coverage 在 d>0 时被
+        // `rasterize_contours` **整体替换**（ab_glyph 的 `outlined.draw` 结果
+        // 被丢弃），而 94f4eaf 的回退修复让 A 通道（真实 SDF）比以前更要命。
+        // 这里把两个栅格化器的输出并排打出来，定位弱横画是谁的锅。
+        {
+            let cjk_path = r"C:\Windows\Fonts\msyh.ttc";
+            if let Ok(bytes) = std::fs::read(cjk_path) {
+                let mut src =
+                    zephyra_vector::text::ab_glyph_source::AbGlyphSource::from_bytes(1, &bytes)
+                        .ok();
+                if let Some(src) = src.as_mut() {
+                    let gid = src.glyph_in(case.ch, &style).1;
+                    for (label, d) in [("d=0(ab_glyph原生)", 0.0f32), ("d=1.8(外扩栅格)", 1.8)]
+                    {
+                        src.set_synthetic_bold_px(d);
+                        if let Some(r) = src.rasterize_in(1, gid, tier) {
+                            let pw = r.width as usize + 2 * SDF_PADDING as usize;
+                            let ph = r.height as usize + 2 * SDF_PADDING as usize;
+                            eprintln!(
+                                "[rast] {label} core={}x{} padded={pw}x{ph}",
+                                r.width, r.height
+                            );
+                            // A 通道（真实 SDF 的灰度副本）>=128 视作墨，打位图像。
+                            for y in (0..ph).step_by(step) {
+                                let mut line = String::new();
+                                for x in (0..pw).step_by(step) {
+                                    let i = (y * pw + x) * 4;
+                                    if i + 3 < r.sdf.len() {
+                                        let a = r.sdf[i + 3];
+                                        line.push(if a >= 200 {
+                                            '#'
+                                        } else if a >= 128 {
+                                            '+'
+                                        } else if a >= 64 {
+                                            '*'
+                                        } else if a > 0 {
+                                            '.'
+                                        } else {
+                                            ' '
+                                        });
+                                    }
+                                }
+                                eprintln!("[rast] {line}");
+                            }
+                        }
+                    }
+                    src.set_synthetic_bold_px(1.8);
+                }
+            } else {
+                eprintln!("[rast] 读不到 {cjk_path}，跳过栅格化器对账");
+            }
+        }
+
+        // ── 2d. 轮廓缠绕方向对账（2026-12-10 夜：外扩栅格化挖洞嫌疑）──
+        {
+            let cjk_path = r"C:\Windows\Fonts\msyh.ttc";
+            if let Ok(bytes) = std::fs::read(cjk_path) {
+                let upem = rustybuzz::ttf_parser::Face::parse(&bytes, 0)
+                    .map(|f| f.units_per_em() as f32)
+                    .unwrap_or(2048.0);
+                let contours = zephyra_vector::text::msdf::outline_contours(
+                    &bytes,
+                    g.glyph_id as u16,
+                    tier as f32 / upem,
+                    (0.0, 0.0),
+                    &[],
+                );
+                let mut cw = 0usize;
+                let mut ccw = 0usize;
+                let mut rows: Vec<String> = Vec::new();
+                for (i, c) in contours.iter().enumerate() {
+                    let mut a = 0.0f32;
+                    for j in 0..c.len() {
+                        let p = c[j];
+                        let q = c[(j + 1) % c.len()];
+                        a += p.0 * q.1 - q.0 * p.1;
+                    }
+                    a *= 0.5;
+                    if a >= 0.0 {
+                        cw += 1;
+                    } else {
+                        ccw += 1;
+                    }
+                    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                    for &(x, y) in c {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
+                    rows.push(format!(
+                        "#{i}:{} area={a:.0} bbox=({x0:.0},{y0:.0})..({x1:.0},{y1:.0}) n={}",
+                        c.len(),
+                        if a >= 0.0 { "CW" } else { "CCW" }
+                    ));
+                }
+                eprintln!(
+                    "[wind] '{}' 轮廓 {} 条：CW(正)={cw} CCW(负)={ccw}",
+                    case.ch,
+                    contours.len()
+                );
+                for r in rows.iter().take(20) {
+                    eprintln!("[wind] {r}");
+                }
+            }
+        }
         // ── 3. 真值 + 复刻（当前配置） ──
         let inv = 1.0 / side as f32;
         let (uvo_x, uvo_y) = (ox * inv, oy * inv);

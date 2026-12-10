@@ -14,15 +14,29 @@
 
 /// 把闭合轮廓沿外法线推出 `distance`（基准像素）。
 ///
+/// **外框向外扩、孔（计数器）朝孔内缩** —— 两条轮廓都走"让墨迹长胖"的方向。
+/// 2026-12-10 修复前对两种轮廓一律沿"远离自身内部"外扩：外框长胖是对的，
+/// 孔却**反向长大**，把密字形的细横画啃出洞（「要」覀 框顶横中间一个
+/// 28 纹素的洞，用户 22:00 追贴"上面的西有明显问题"；探针 `[rast]` 对账：
+/// d=0 整宽实心，d=1.8 中间 `*******`）。
+///
 /// 顶点用相邻两条边的外法线角平分线做 miter；凹角处对 miter 长度做上限钳制，
 /// 避免尖锐内角产生长刺。`distance <= 0` 时原样返回。
 pub fn offset_contours(contours: &[Vec<(f32, f32)>], distance: f32) -> Vec<Vec<(f32, f32)>> {
     if distance <= 0.0 {
         return contours.to_vec();
     }
+    // 孔判定用**嵌套奇偶**（被奇数层其他轮廓包住 = 孔），不用缠绕符号 ——
+    // TrueType 按深度交替缠绕，但 CFF / 字体怪胎不保证，奇偶判据对任何
+    // winding 约定都成立。TrueType 计数器 1 层、字内字（如"回"里的口）
+    // 2 层是墨、3 层又回到孔。
+    let counters: Vec<bool> = (0..contours.len())
+        .map(|i| is_counter(contours, i))
+        .collect();
     contours
         .iter()
-        .map(|c| offset_contour(c, distance))
+        .zip(&counters)
+        .map(|(c, &hole)| offset_contour(c, distance, hole))
         .filter(|c| c.len() >= 3)
         .collect()
 }
@@ -33,13 +47,48 @@ pub fn offset_contours(contours: &[Vec<(f32, f32)>], distance: f32) -> Vec<Vec<(
 ///
 /// [`offset_contours`] 末尾会 `filter(|c| c.len() >= 3)`，点数可能变化，
 /// 调用方就没法把**自己的附加数据**（例如 Skia conic 路径的
-/// on/off-curve 标志）按索引搬过去。单条形式保证 1:1，Skia A8 路径靠它
-/// 把合成粗体接到 conic 轮廓上（见 `stack.rs` 的 `dilate_conics`）。
+/// on/off-curve 标志）按索引搬过去。单条形式保证 1:1。
+///
+/// 单条调用拿不到嵌套上下文，孔判定退化用面积符号（本仓 y 向下约定：
+/// 正面积 = 外框、负面积 = 计数器）。
 pub fn offset_closed_contour(c: &[(f32, f32)], distance: f32) -> Vec<(f32, f32)> {
     if distance <= 0.0 {
         return c.to_vec();
     }
-    offset_contour(c, distance)
+    offset_contour(c, distance, signed_area(c) < 0.0)
+}
+
+/// 射线法：点是否在闭合轮廓内。
+fn point_in_contour(c: &[(f32, f32)], p: (f32, f32)) -> bool {
+    let mut inside = false;
+    let n = c.len();
+    for i in 0..n {
+        let a = c[i];
+        let b = c[(i + 1) % n];
+        if (a.1 > p.1) != (b.1 > p.1) {
+            let t = (p.1 - a.1) / (b.1 - a.1);
+            if p.0 < a.0 + t * (b.0 - a.0) {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// 第 `i` 条轮廓是不是计数器（孔）：被**奇数**层其他轮廓包含即是。
+/// 用轮廓首点做代表点 —— 同字形轮廓不会精确共享顶点。
+fn is_counter(contours: &[Vec<(f32, f32)>], i: usize) -> bool {
+    let p = match contours[i].first() {
+        Some(&p) => p,
+        None => return false,
+    };
+    let mut depth = 0usize;
+    for (j, other) in contours.iter().enumerate() {
+        if i != j && point_in_contour(other, p) {
+            depth += 1;
+        }
+    }
+    depth % 2 == 1
 }
 
 fn signed_area(c: &[(f32, f32)]) -> f32 {
@@ -52,13 +101,16 @@ fn signed_area(c: &[(f32, f32)]) -> f32 {
     a * 0.5
 }
 
-fn offset_contour(c: &[(f32, f32)], d: f32) -> Vec<(f32, f32)> {
+/// `shrink` = 这条是计数器（孔）：方向取反，朝孔内缩（等效于墨迹长胖）。
+fn offset_contour(c: &[(f32, f32)], d: f32, shrink: bool) -> Vec<(f32, f32)> {
     let n = c.len();
     if n < 3 {
         return c.to_vec();
     }
-    // y 向下坐标：shoelace 面积为正 = 视觉顺时针，此时 (dy,-dx) 指向外侧。
+    // y 向下坐标：shoelace 面积为正 = 视觉顺时针，此时 (dy,-dx) 指向远离
+    // 自身内部的外侧。计数器要反向（朝孔内），让孔收缩、孔壁长胖。
     let sign = if signed_area(c) >= 0.0 { 1.0 } else { -1.0 };
+    let push = if shrink { -sign } else { sign };
     let mut normals = Vec::with_capacity(n);
     for i in 0..n {
         let p = c[i];
@@ -67,7 +119,7 @@ fn offset_contour(c: &[(f32, f32)], d: f32) -> Vec<(f32, f32)> {
         let dy = q.1 - p.1;
         let len = (dx * dx + dy * dy).sqrt();
         if len > 1e-6 {
-            normals.push((sign * dy / len, sign * -dx / len));
+            normals.push((push * dy / len, push * -dx / len));
         } else {
             normals.push((0.0, 0.0));
         }
